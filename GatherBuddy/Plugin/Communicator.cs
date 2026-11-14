@@ -6,6 +6,8 @@ using GatherBuddy.Alarms;
 using GatherBuddy.Classes;
 using GatherBuddy.Config;
 using GatherBuddy.Enums;
+using GatherBuddy.ForkLogic;
+using GatherBuddy.Helpers;
 using GatherBuddy.Interfaces;
 using GatherBuddy.Structs;
 using GatherBuddy.Time;
@@ -76,7 +78,7 @@ public static class Communicator
     {
         var entry = new XivChatEntry()
         {
-            Message = message,
+            Message = Labelled(message),
             Name = SeString.Empty,
             Type = GatherBuddy.Config.ChatTypeMessage,
         };
@@ -85,13 +87,73 @@ public static class Communicator
 
     public static void PrintError(SeString message)
     {
+        _lastProblem = (message.TextValue, Environment.TickCount64);
         var entry = new XivChatEntry()
         {
-            Message = message,
+            Message = Labelled(message),
             Name = SeString.Empty,
             Type = GatherBuddy.Config.ChatTypeError,
         };
         Dalamud.Chat.Print(entry);
+    }
+
+    public enum Tone
+    {
+        Problem,
+        Info,
+        Good,
+        Needed,
+    }
+
+    // fork: a run's end, or anything a run needs from the player, is printed the way the crafting run's end list is (ForkChat)
+    public static void PrintRun(string message, string? label = null, Tone tone = Tone.Problem)
+    {
+        if (tone == Tone.Problem)
+            _lastProblem = (message, Environment.TickCount64);
+        PrintTinted(TextRules.WithRunLabel(TextRules.Tagged(message), label ?? RunLabel.Current), tone);
+    }
+
+    // fork: kept so a stop that was given no reason can quote it
+    private static (string Text, long At) _lastProblem;
+
+    public static string? RecentProblem(long withinMs = 1500)
+        => _lastProblem.Text != null && Environment.TickCount64 - _lastProblem.At <= withinMs ? _lastProblem.Text : null;
+
+    // that channel shows red in every tab; the color says whether a line is a problem, plain news, or good news
+    public static void PrintTinted(string text, Tone tone)
+    {
+        ushort color = tone switch
+        {
+            Tone.Info   => 1,
+            Tone.Good   => Gui.KeepMarkFrames.MadeColor,
+            Tone.Needed => Gui.KeepMarkFrames.NeededColor,
+            _           => 0,
+        };
+        if (color == 0)
+            Dalamud.Chat.PrintError(text);
+        else
+            Dalamud.Chat.PrintError(new SeStringBuilder().AddUiForeground(color).AddText(text).AddUiForegroundOff().Build());
+    }
+
+    public static void PrintRun(SeString message)
+    {
+        _lastProblem = (message.TextValue, Environment.TickCount64);
+        Dalamud.Chat.PrintError(Labelled(message));
+    }
+
+    // fork: a line printed during a run names the run's list
+    private static SeString Labelled(SeString message)
+    {
+        var label = RunLabel.Current;
+        if (label == null || message.TextValue.Contains(label, StringComparison.Ordinal))
+            return message;
+
+        var payloads = message.Payloads.ToList();
+        if (payloads.Count > 0 && payloads[0] is TextPayload { Text: { } first })
+            payloads[0] = new TextPayload(TextRules.WithRunLabel(first, label));
+        else
+            payloads.Insert(0, new TextPayload($"[{label}] "));
+        return new SeString(payloads);
     }
 
     public static void Print(string message)

@@ -8,8 +8,10 @@ using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using GatherBuddy.ForkLogic;
 using GatherBuddy.AutoGather.Helpers;
 using GatherBuddy.Automation;
+using GatherBuddy.Helpers;
 using GatherBuddy.Plugin;
 using GatherBuddy.SeFunctions;
 using Lumina.Excel;
@@ -22,6 +24,7 @@ using System.Threading.Tasks;
 using GameObjectStruct = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using MapType = FFXIVClientStructs.FFXIV.Client.UI.Agent.MapType;
 using PlayerState = FFXIVClientStructs.FFXIV.Client.Game.UI.PlayerState;
+using System.Linq;
 
 namespace GatherBuddy.Vulcan.Vendors;
 
@@ -533,6 +536,7 @@ public class VendorNavigator
         && currentDistrict == targetDistrict;
 
     private const float LiveNpcInteractionDistance = 5.0f;
+    private const float  VendorTargetDistance               = 10.0f;
     private const float CachedInteractionDistance = 5.0f;
     private const float AetheryteSourceInteractionDistance = 15.0f;
     private const float AetheryteSourceHorizontalInteractionDistance = 11.0f;
@@ -654,6 +658,8 @@ public class VendorNavigator
     private DateTime _lastGroundRetryTime;
     private int _groundRetryCount;
     private DateTime _forceInteractionRangeApproachUntil;
+    private DateTime                 _straightWalkUntil;
+    private int                      _straightWalks;
     private DateTime _lastTeleportWaitDiagnosticsLogTime;
 
     public bool IsReadyToPurchase => _state == State.ReadyToPurchase;
@@ -679,7 +685,9 @@ public class VendorNavigator
 
         PlaceMapFlag(target);
 
-        var shouldForceFreshHousingEntry = ShouldForceFreshHousingEntry(Dalamud.ClientState.TerritoryType, target.TerritoryId);
+        // fork: every ward has the same NPCs and bells, so a trip that starts in the target's ward stays in it
+        var shouldForceFreshHousingEntry = ShouldForceFreshHousingEntry(Dalamud.ClientState.TerritoryType, target.TerritoryId)
+         && Dalamud.ClientState.TerritoryType != target.TerritoryId;
 
         if (!continueCurrentVendorInteraction && shouldForceFreshHousingEntry)
         {
@@ -799,6 +807,8 @@ public class VendorNavigator
         _lastGroundRetryTime = DateTime.MinValue;
         _groundRetryCount = 0;
         _forceInteractionRangeApproachUntil = DateTime.MinValue;
+        _straightWalkUntil                   = DateTime.MinValue;
+        _straightWalks                       = 0;
         _teleportWaitStartTime = DateTime.MinValue;
         _lastTeleportWaitDiagnosticsLogTime = DateTime.MinValue;
     }
@@ -894,11 +904,23 @@ public class VendorNavigator
             return;
         }
 
+        var currentTerritoryId = (uint)Dalamud.ClientState.TerritoryType;
+        var shardInView        = TryGetNearestAethernetSource(out _, out _, out _);
         if (aethernetName != null
          && parentTerritoryId != 0
-         && Dalamud.ClientState.TerritoryType == parentTerritoryId)
+         && currentTerritoryId == parentTerritoryId
+         && shardInView)
         {
             QueueLocalAethernetTeleport(aethernetName, parentTerritoryId);
+            return;
+        }
+
+        if (aethernetName == null && !requiresHousingEntry && !requiresFirmamentEntry && shardInView
+         && ByAethernet(currentTerritoryId, _target.TerritoryId)
+         && TryFindNearestShardInTerritory(_target.TerritoryId, _target.Position, out var cityShardName, out _, out _))
+        {
+            GatherBuddy.Log.Debug($"[VendorNavigator] Same city: aethernet to '{cityShardName}' rather than a teleport to aetheryte {aetheryteId}");
+            QueueLocalAethernetTeleport(cityShardName, currentTerritoryId);
             return;
         }
 
@@ -1097,7 +1119,7 @@ public class VendorNavigator
          && !Lifestream.IsBusy()
          && TryFindNearestShardInTerritory(_target.TerritoryId, _target.Position, out var shardName, out var shardDistanceToVendor, out var shardDistanceToPlayer))
         {
-            if (shardDistanceToPlayer <= 10f)
+            if (shardDistanceToPlayer <= 10f || WalkIsShorter(pos, shardDistanceToVendor))
             {
                 _attemptedHousingShardTeleport = true;
             }
@@ -1124,6 +1146,12 @@ public class VendorNavigator
         StartVNavmesh(destination, usingLiveNpc, destinationMode);
     }
 
+    private bool WalkIsShorter(Vector3 position, float shardDistanceToTarget)
+        => _target != null
+         && TripRules.WalkInstead(GetHorizontalDistance(position, _target.Position),
+                TryGetNearestAethernetSource(out _, out var sourceDistance, out _) ? sourceDistance : null,
+                shardDistanceToTarget, LocalAethernetEstimatedInteractionCost);
+
     private bool HandlePendingHousingShardTeleport()
     {
         if (_pendingHousingShardTeleportName == null)
@@ -1133,8 +1161,10 @@ public class VendorNavigator
 
         if (!TryGetNearestAethernetSource(out var sourceAetheryte, out var sourceHorizontalDistance, out var sourceDistance) || sourceAetheryte == null)
         {
-            LogHousingEntryStatus("[VendorNavigator] Waiting for a residential aetheryte or shard source before housing aethernet teleport");
-            return true;
+            GatherBuddy.Log.Debug($"[VendorNavigator] No aethernet shard in view for the ward shard hop to '{_pendingHousingShardTeleportName}'; walking instead");
+            _pendingHousingShardTeleportName     = null;
+            _pendingHousingShardDistanceToVendor = 0f;
+            return false;
         }
 
         var interactionDistance = GetAethernetSourceInteractionDistance(sourceAetheryte);
@@ -1214,7 +1244,8 @@ public class VendorNavigator
 
         if (!TryGetNearestAethernetSource(out var sourceAetheryte, out var sourceHorizontalDistance, out var sourceDistance) || sourceAetheryte == null)
         {
-            LogHousingEntryStatus("[VendorNavigator] Waiting for a city aetheryte or shard source before local aethernet teleport");
+            GatherBuddy.Log.Debug($"[VendorNavigator] No aethernet shard in view for the aethernet to '{_pendingAethernetName}'; going on without it");
+            DropAethernetHop();
             return true;
         }
 
@@ -1304,13 +1335,9 @@ public class VendorNavigator
             return false;
         }
 
-        var sourceApproachDistance = AetheryteSourceInteractionDistance;
-
-        if (TryGetNearestAethernetSource(out var sourceAetheryte, out var sourceHorizontalDistance, out var sourceDistance) && sourceAetheryte != null)
-        {
-            sourceApproachDistance = GetAethernetSourceApproachDistance(sourceAetheryte, sourceHorizontalDistance, sourceDistance);
-        }
-
+        if (!TryGetNearestAethernetSource(out var sourceAetheryte, out var sourceHorizontalDistance, out var sourceDistance) || sourceAetheryte == null)
+            return false;
+        var sourceApproachDistance = GetAethernetSourceApproachDistance(sourceAetheryte, sourceHorizontalDistance, sourceDistance);
         var alreadyAtSource = sourceApproachDistance <= 2f;
         var estimatedInteractionCost = alreadyAtSource ? 0f : LocalAethernetEstimatedInteractionCost;
         var requiredSavings = alreadyAtSource ? 0f : LocalAethernetMinimumSavings;
@@ -1324,6 +1351,24 @@ public class VendorNavigator
         QueueLocalAethernetTeleport(shardName, _target.TerritoryId);
         GatherBuddy.Log.Debug($"[VendorNavigator] Using local aethernet to '{shardName}' for {_target.NpcName}: direct={directDistanceToVendor:F1}m, sourceApproach={sourceApproachDistance:F1}m, post-teleport={shardDistanceToVendor:F1}m, interactionCost={estimatedInteractionCost:F1}m, estimatedSavings={estimatedSavings:F1}m");
         return true;
+    }
+
+    // fork: within the target's zone the rest is a walk; from elsewhere the trip planner runs again and, with no shard in view, teleports
+    private void DropAethernetHop()
+    {
+        _pendingAethernetName                = null;
+        _pendingAethernetNeedsSourceApproach = false;
+        _pendingAethernetParentTerritoryId   = 0;
+        if (IsEquivalentTerritory(Dalamud.ClientState.TerritoryType, _target!.TerritoryId))
+        {
+            _state          = State.WaitingForZoneLoad;
+            _stateStartTime = DateTime.UtcNow - TimeSpan.FromSeconds(ZoneLoadWait);
+            return;
+        }
+
+        _teleportAttempted = false;
+        _state             = State.Teleporting;
+        _stateStartTime    = DateTime.UtcNow;
     }
 
     private void QueueLocalAethernetTeleport(string aethernetName, uint parentTerritoryId)
@@ -1513,15 +1558,13 @@ public class VendorNavigator
                         TryLand();
                     }
                 }
-                else
+                else if (liveNpc != null)
                 {
-                    if (usingLiveNpc && liveNpc != null)
-                    {
-                        _forceInteractionRangeApproachUntil = DateTime.UtcNow.AddSeconds(VendorInteractionRangeFallbackDurationSeconds);
-                        GatherBuddy.Log.Debug($"[VendorNavigator] Reached live NPC staging point near {GetDisplayName(liveNpc)}, falling back to direct interaction-range navigation");
-                        StartVNavmesh(GetLiveNpcFallbackDestination(liveNpc), true, NavigationDestinationMode.TargetInteractionRange);
-                        return;
-                    }
+                    // a staging point reached on foot is only ever a step towards the vendor; idling there was the old stall
+                    _forceInteractionRangeApproachUntil = DateTime.UtcNow.AddSeconds(VendorInteractionRangeFallbackDurationSeconds);
+                    GatherBuddy.Log.Debug($"[VendorNavigator] Reached live NPC staging point near {GetDisplayName(liveNpc)}, falling back to direct interaction-range navigation");
+                    StartVNavmesh(GetLiveNpcFallbackDestination(liveNpc), true, NavigationDestinationMode.TargetInteractionRange);
+                    return;
                 }
                 ClearGroundApproachProgress();
                 return;
@@ -1547,6 +1590,15 @@ public class VendorNavigator
             _state = State.ReadyToPurchase;
             return;
         }
+
+        if (DateTime.UtcNow < _straightWalkUntil)
+            return;
+
+        if (liveNpc != null && OnFoot()
+         && TripRules.StandsAbove(GetHorizontalDistance(playerPos, liveNpc.Position), playerPos.Y - liveNpc.Position.Y, LiveNpcInteractionDistance, VendorInteractionMaxVerticalDistance)
+         && TryGetVendorStagingDestination(liveNpc, out var stepDown, out _)
+         && WalkStraight(stepDown, $"standing {playerPos.Y - liveNpc.Position.Y:F1}m above {GetDisplayName(liveNpc)}, walking off towards {stepDown}"))
+            return;
 
         if (ShouldRepath(destination, usingLiveNpc, destinationMode))
         {
@@ -1604,8 +1656,13 @@ public class VendorNavigator
         return bestObject;
     }
 
+    // fork: no target until close; the interaction targets the vendor itself, so nothing needs it earlier
     private unsafe void TryTargetLiveNpc(IGameObject liveNpc)
     {
+        var player = Dalamud.Objects.LocalPlayer;
+        if (player == null || Vector3.Distance(player.Position, liveNpc.Position) > VendorTargetDistance)
+            return;
+
         var targetSystem = TargetSystem.Instance();
         if (targetSystem == null)
         {
@@ -1641,7 +1698,8 @@ public class VendorNavigator
         if (isAirborne && hasStagingDestination && shouldUseCloseRangeLiveNpcApproach && liveNpc != null)
         {
             airborneDirectLiveNpcDestination = ResolveLiveNpcFallbackDestination(liveNpc, out var usesProjectedDestination);
-            useAirborneDirectLiveNpcNavigation = !usesProjectedDestination;
+            // without a floor point near the vendor, the raw position is whatever is above it, as a canopy was
+            useAirborneDirectLiveNpcNavigation = usesProjectedDestination;
         }
 
         if (useAirborneDirectLiveNpcNavigation && liveNpc != null)
@@ -1717,6 +1775,11 @@ public class VendorNavigator
             return false;
         }
 
+        var onFoot = !_pathUsesFlight && !_pathUsesCombinedApproach && !_mountingUp && !_waitingForMount
+         && !Dalamud.Conditions[ConditionFlag.Mounted] && !Dalamud.Conditions[ConditionFlag.InFlight] && !Dalamud.Conditions[ConditionFlag.Diving];
+        if (TripRules.WalksToVendor(onFoot, GetHorizontalDistance(playerPosition, liveNpc.Position)))
+            return true;
+
         if (_usingLiveNpcDestination
          && !_pathUsesFlight
          && !_pathUsesCombinedApproach
@@ -1734,6 +1797,32 @@ public class VendorNavigator
 
     private bool IsGroundApproachStabilizing()
         => DateTime.UtcNow < _forceGroundApproachUntil;
+
+    private bool OnFoot()
+        => !_pathUsesFlight && !_pathUsesCombinedApproach && !_mountingUp && !_waitingForMount
+         && !Dalamud.Conditions[ConditionFlag.Mounted] && !Dalamud.Conditions[ConditionFlag.InFlight] && !Dalamud.Conditions[ConditionFlag.Diving];
+
+    // fork: vnavmesh follows given waypoints as they are, so a short stretch off the mesh is walked in a straight line
+    private bool WalkStraight(Vector3 destination, string why)
+    {
+        if (_straightWalks >= TripRules.StraightWalkTries)
+            return false;
+
+        StopPathing();
+        _straightWalks++;
+        _straightWalkUntil        = DateTime.UtcNow.AddSeconds(6);
+        _navigationDestination    = destination;
+        _hasNavigationDestination = true;
+        _usingLiveNpcDestination  = true;
+        _lastRepathTime           = DateTime.UtcNow;
+        GatherBuddy.Log.Debug($"[VendorNavigator] Walking straight ({_straightWalks}/{TripRules.StraightWalkTries}): {why}");
+        VNavmesh.Path.MoveTo([destination], false);
+        return true;
+    }
+
+    private bool TryWalkStraightToVendor(Vector3 playerPosition, IGameObject liveNpc, string why)
+        => TripRules.WalksStraight(OnFoot(), GetHorizontalDistance(playerPosition, liveNpc.Position), MathF.Abs(playerPosition.Y - liveNpc.Position.Y))
+         && WalkStraight(liveNpc.Position, $"{why}; {GetDisplayName(liveNpc)} is {GetHorizontalDistance(playerPosition, liveNpc.Position):F1}m away off the mesh");
 
     private bool IsFlightVendorApproachActive(Vector3 destination)
     {
@@ -1927,6 +2016,9 @@ public class VendorNavigator
                     return;
                 }
             }
+            if (!_pathUsesFlight && FindLiveNpcObject() is { } unreached && Dalamud.Objects.LocalPlayer?.Position is { } here
+             && TryWalkStraightToVendor(here, unreached, "no path to the vendor"))
+                return;
             GatherBuddy.Log.Error($"[VendorNavigator] VNavmesh failed to find a path to {_navigationDestination}");
             StopPathing();
             _state = State.Failed;
@@ -2416,7 +2508,7 @@ public class VendorNavigator
             return false;
         }
 
-        var mountId = GatherBuddy.Config.AutoGatherConfig.AutoGatherMountId;
+        var mountId = CharacterSettings.MountId;
         var success = false;
         if (IsMountUnlocked(mountId) && actionManager->GetActionStatus(ActionType.Mount, mountId) == 0)
         {
@@ -2865,6 +2957,8 @@ public class VendorNavigator
             return false;
         }
 
+        if (liveNpc != null && TryWalkStraightToVendor(playerPosition, liveNpc, "the ground path stalled short of the vendor"))
+            return true;
         if (liveNpc != null
          && destinationMode != NavigationDestinationMode.TargetInteractionRange
          && _forceInteractionRangeApproachUntil < now)
@@ -3080,6 +3174,57 @@ public class VendorNavigator
 
     internal static uint GetPrimaryRouteAetheryteId(uint targetTerritoryId, Vector3 npcPosition)
         => FindBestRoute(targetTerritoryId, npcPosition, false).AetheryteId;
+
+    private static readonly Dictionary<uint, HashSet<int>> AethernetGroupsByTerritory = new();
+
+    internal static bool ByAethernet(uint fromTerritoryId, uint toTerritoryId)
+    {
+        if (fromTerritoryId == toTerritoryId || TryGetHousingDistrict(fromTerritoryId, out _) || TryGetHousingDistrict(toTerritoryId, out _)
+         || fromTerritoryId == FirmamentTerritoryId || toTerritoryId == FirmamentTerritoryId)
+            return false;
+
+        var from = AethernetGroups(fromTerritoryId);
+        return AethernetGroups(toTerritoryId).Any(from.Contains);
+    }
+
+    private static HashSet<int> AethernetGroups(uint territoryId)
+    {
+        if (!AethernetGroupsByTerritory.TryGetValue(territoryId, out var groups))
+            AethernetGroupsByTerritory[territoryId] = groups = Dalamud.GameData.GetExcelSheet<Aetheryte>()
+                .Where(a => a.Territory.RowId == territoryId && a.AethernetGroup != 0 && (a.IsAetheryte || a.AethernetName.RowId != 0))
+                .Select(a => (int)a.AethernetGroup)
+                .ToHashSet();
+        return groups;
+    }
+
+    // fork: where a trip into the zone ends, as this navigator travels: a ward's entrance, a shard when the aethernet carries the
+    // character in, else the zone's own aetheryte
+    internal static List<Vector2> LandingPoints(uint fromTerritoryId, uint territoryId)
+    {
+        if (TryGetHousingDistrict(territoryId, out var district))
+            return HousingEntrance(district) is { } entrance ? [entrance] : [];
+
+        var sheet        = Dalamud.GameData.GetExcelSheet<Aetheryte>();
+        var byAethernet  = ByAethernet(fromTerritoryId, territoryId) || !sheet.Any(a => a.IsAetheryte && a.Territory.RowId == territoryId);
+        return sheet.Where(a => a.Territory.RowId == territoryId && (byAethernet ? !a.IsAetheryte && a.AethernetName.RowId != 0 : a.IsAetheryte))
+            .Select(GetAetheryteXZ)
+            .OfType<Vector2>()
+            .ToList();
+    }
+
+    private static Vector2? HousingEntrance(HousingDistrict district)
+    {
+        var housingAethernetSheet = Dalamud.GameData.GetExcelSheet<HousingAethernet>();
+        var mapSheet              = Dalamud.GameData.GetExcelSheet<Map>();
+        foreach (var territoryCandidate in GetHousingDistrictTerritoryCandidates(district))
+        {
+            var first = housingAethernetSheet.Where(a => a.TerritoryType.RowId == territoryCandidate).OrderBy(a => a.Order).FirstOrDefault();
+            if (first.RowId != 0 && GetHousingAetheryteXZ(first, territoryCandidate, mapSheet) is { } entrance)
+                return entrance;
+        }
+
+        return null;
+    }
     private static (uint AetheryteId, string? AethernetName, bool RequiresHousingEntry, bool RequiresFirmamentEntry) FindBestRoute(uint targetTerritoryId, Vector3 npcPosition,
         bool logRouteDiagnostics)
     {
@@ -3170,7 +3315,7 @@ public class VendorNavigator
     }
 
     // Port of Lifestream DataStore.GetTinyAetheryte position logic.
-    private static Vector2? GetAetheryteXZ(Aetheryte shard)
+    internal static Vector2? GetAetheryteXZ(Aetheryte shard)
     {
 
         var mapSheet = Dalamud.GameData.GetExcelSheet<Map>();

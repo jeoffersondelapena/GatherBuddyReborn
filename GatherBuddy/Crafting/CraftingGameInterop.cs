@@ -1,9 +1,11 @@
 using Dalamud.Game.ClientState.Conditions;
 using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using GatherBuddy.Automation;
+using GatherBuddy.ForkLogic;
 using GatherBuddy.Vulcan;
 using Lumina.Excel.Sheets;
 using System;
@@ -23,6 +25,174 @@ public static class CraftingGameInterop
     {
         MissingIngredientsUnableToSelect,
         MissingMaterialsUnableToQuickSynth,
+        JobLevelTooLow,
+        RecipeLocked,
+    }
+
+    // fork: the recipe note never opens a recipe above the class's level, so the queue would only stall on it
+    private static unsafe int JobLevelFor(uint classJob)
+    {
+        var job = Dalamud.GameData.GetExcelSheet<ClassJob>()?.GetRowOrDefault(classJob);
+        var ps = PlayerState.Instance();
+        if (job == null || ps == null || job.Value.ExpArrayIndex < 0) return 0;
+        return ps->ClassJobLevels[job.Value.ExpArrayIndex];
+    }
+
+    private static bool LevelShort(Recipe recipe, out int need, out int have)
+    {
+        need = recipe.RecipeLevelTable.ValueNullable?.ClassJobLevel ?? 0;
+        have = JobLevelFor(8u + recipe.CraftType.RowId);
+        return need != 0 && have != 0 && have < need;
+    }
+
+    // fork: the solver has no answer for a recipe the game will not open, so such a recipe must not wait on it
+    public static bool CannotStart(Recipe recipe)
+        => LevelShort(recipe, out _, out _) || RecipeLocked(recipe, out _);
+
+    public static bool CanCraftNow(Recipe recipe)
+    {
+        var have = JobLevelFor(8u + recipe.CraftType.RowId);
+        return have > 0 && have >= (recipe.RecipeLevelTable.ValueNullable?.ClassJobLevel ?? 0) && !RecipeLocked(recipe, out _);
+    }
+
+    private static string JobName(uint classJob)
+        => TextRules.Capitalized(Dalamud.GameData.GetExcelSheet<ClassJob>()?.GetRowOrDefault(classJob)?.Name.ExtractText() ?? $"job {classJob}");
+
+    // fork: everything the recipe note or the game checks before a craft starts, read before the run sources anything
+    public static Gate? GateFor(Recipe recipe)
+    {
+        var classJob = 8u + recipe.CraftType.RowId;
+        var job      = JobName(classJob);
+        if (JobLevelFor(classJob) == 0)
+            return new Gate(GateKind.Class, $"{job}, which is not unlocked");
+        if (LevelShort(recipe, out var need, out var have))
+            return new Gate(GateKind.Level, GateRules.Need($"{job} level", need, have));
+        if (RecipeLocked(recipe, out var locked))
+            return new Gate(locked.StartsWith("the book") ? GateKind.Book : GateKind.Quest, locked);
+
+        if (!GearsetStatsReader.HasGearset(classJob))
+            return new Gate(GateKind.Gearset, $"a gearset for {job}, which has none");
+        // stats that cannot be read now are not a gate; the craft finds out at its turn, as before
+        if (GearsetStatsReader.ReadGearsetStatsForJob(classJob) is { } stats)
+        {
+            if (GateRules.Short(recipe.RequiredCraftsmanship, stats.Craftsmanship))
+                return new Gate(GateKind.Stats, GateRules.Need("craftsmanship", recipe.RequiredCraftsmanship, stats.Craftsmanship));
+            if (GateRules.Short(recipe.RequiredControl, stats.Control))
+                return new Gate(GateKind.Stats, GateRules.Need("control", recipe.RequiredControl, stats.Control));
+            if (recipe.IsSpecializationRequired && !stats.Specialist)
+                return new Gate(GateKind.Specialist, $"a {job} specialist's soul crystal");
+        }
+        if (recipe.ItemRequired.RowId != 0 && AutoGather.Collectables.ItemHelper.GetInventoryAndArmoryItemCount(recipe.ItemRequired.RowId, true) == 0)
+            return new Gate(GateKind.Item, GetItemName(recipe.ItemRequired.RowId) + " in your possession");
+        if (recipe.StatusRequired.RowId != 0 && Dalamud.Framework.IsInFrameworkUpdateThread
+         && Dalamud.Objects.LocalPlayer?.StatusList.Any(st => st.StatusId == recipe.StatusRequired.RowId) != true)
+            return new Gate(GateKind.Status, "the status " + (recipe.StatusRequired.ValueNullable?.Name.ExtractText() ?? $"{recipe.StatusRequired.RowId}"));
+        return null;
+    }
+
+    private static bool RecordLevelShortfall(Recipe recipe)
+    {
+        if (!LevelShort(recipe, out var need, out var have)) return false;
+        var classJob = 8u + recipe.CraftType.RowId;
+        var jobName = JobName(classJob);
+        var itemName = GetItemName(recipe.ItemResult.RowId);
+        _lastPreparationFailure = new CraftPreparationFailure(recipe.RowId, CraftPreparationFailureReason.JobLevelTooLow, recipe.ItemResult.RowId, need, have, 0,
+            $"{jobName} level {need} (yours is {have})");
+        GatherBuddy.Log.Warning($"[fork] '{itemName}' (recipe {recipe.RowId}) needs {jobName} level {need}, have {have}");
+        return true;
+    }
+
+    // fork: a master recipe whose book is unread is not in the log either, so the recipe note never opens it
+    public static unsafe bool RecipeLocked(Recipe recipe, out string need)
+    {
+        need = "";
+        var bookId = recipe.SecretRecipeBook.RowId;
+        if (bookId != 0 && !PlayerState.Instance()->IsSecretRecipeBookUnlocked(bookId))
+        {
+            need = "the book " + (recipe.SecretRecipeBook.ValueNullable?.Name.ExtractText() ?? $"{bookId}");
+            return true;
+        }
+        var quest = UnlockQuestFor(recipe);
+        if (quest.Id != 0 && !QuestManager.IsQuestComplete(quest.Id))
+        {
+            need = $"the quest '{quest.Name}'" + (quest.Who.Length > 0 ? $" ({quest.Who}'s deliveries)" : "");
+            return true;
+        }
+        return false;
+    }
+
+    private const uint CollectablesUnlockQuest = 67631;
+
+    private static Dictionary<uint, (uint Id, string Name, string Who)>? _deliveryQuests;
+
+    // collectable metadata key 1 is a scrip collectable, 3 a custom delivery whose row is the client's supply index
+    private static (uint Id, string Name, string Who) UnlockQuestFor(Recipe recipe)
+    {
+        switch (recipe.CollectableMetadataKey)
+        {
+            case 1: return (CollectablesUnlockQuest, "Inscrutable Tastes", "");
+            case 3:
+                _deliveryQuests ??= DeliveryQuests();
+                return _deliveryQuests.TryGetValue(recipe.CollectableMetadata.RowId, out var q) ? q : default;
+            case 0:
+                _pageQuests ??= PageQuests();
+                return _pageQuests.TryGetValue(recipe.RecipeNotebookList.RowId, out var byPage) ? byPage : default;
+            default: return default;
+        }
+    }
+
+    private static Dictionary<uint, (uint Id, string Name, string Who)>? _pageQuests;
+
+    // The Stormblood clients' original request items lost their supply link; their log pages still name the client.
+    private static Dictionary<uint, (uint Id, string Name, string Who)> PageQuests()
+    {
+        var pages = new Dictionary<uint, (uint Id, string Name, string Who)?>();
+        var sheet = Dalamud.GameData.GetExcelSheet<Recipe>();
+        if (sheet == null)
+            return new();
+        _deliveryQuests ??= DeliveryQuests();
+        foreach (var r in sheet)
+        {
+            if (r.CollectableMetadataKey != 3 || !_deliveryQuests.TryGetValue(r.CollectableMetadata.RowId, out var q))
+                continue;
+            var page = r.RecipeNotebookList.RowId;
+            if (page == 0)
+                continue;
+            if (!pages.TryGetValue(page, out var seen))
+                pages[page] = q;
+            else if (seen is { } s && s.Id != q.Id)
+                pages[page] = null;
+        }
+        return pages.Where(kv => kv.Value != null).ToDictionary(kv => kv.Key, kv => kv.Value!.Value);
+    }
+
+    private static Dictionary<uint, (uint Id, string Name, string Who)> DeliveryQuests()
+    {
+        var map   = new Dictionary<uint, (uint, string, string)>();
+        var sheet = Dalamud.GameData.GetExcelSheet<SatisfactionNpc>();
+        if (sheet == null)
+            return map;
+        foreach (var npc in sheet)
+        {
+            var quest = npc.QuestRequired.RowId;
+            if (quest == 0)
+                continue;
+            var name = npc.QuestRequired.ValueNullable?.Name.ExtractText() ?? $"quest {quest}";
+            var who  = npc.Npc.ValueNullable?.Singular.ExtractText() ?? "";
+            foreach (var p in npc.SatisfactionNpcParams)
+                map.TryAdd((uint)p.SupplyIndex, (quest, name, who));
+        }
+        return map;
+    }
+
+    private static bool RecordLocked(Recipe recipe)
+    {
+        if (!RecipeLocked(recipe, out var need))
+            return false;
+        var itemName = GetItemName(recipe.ItemResult.RowId);
+        _lastPreparationFailure = new CraftPreparationFailure(recipe.RowId, CraftPreparationFailureReason.RecipeLocked, recipe.ItemResult.RowId, 0, 0, 0, need);
+        GatherBuddy.Log.Warning($"[fork] '{itemName}' (recipe {recipe.RowId}) needs {need}");
+        return true;
     }
 
     private static string GetItemName(uint itemId)
@@ -261,6 +431,8 @@ public static class CraftingGameInterop
         _taskManagerIdleSince = DateTime.MinValue;
         _lastPreparationFailure = null;
         GatherBuddy.Log.Debug($"[Crafting] StartCraft - entering PreparingCraft state (QuickSynth={useQuickSynthesis})");
+        if (RecordLevelShortfall(recipe) || RecordLocked(recipe))
+            return;
 
         var tm = GatherBuddy.AutoGather?.TaskManager;
         if (tm == null)

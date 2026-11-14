@@ -10,6 +10,7 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using GatherBuddy.Helpers;
 
 namespace GatherBuddy.Crafting;
 
@@ -798,6 +799,7 @@ public class RaphaelSolveCoordinator
             cacheEntry.ActionIds = actionIds;
             _cachedSolutions[key] = cacheEntry;
             GatherBuddy.Log.Information($"[RaphaelSolveCoordinator] SUCCESS: Raphael solved recipe {request.RecipeId} with {actionIds.Count} actions");
+            DoctorNote.Set(null);
             Save();
         }
         catch (OperationCanceledException) when (_inProgressTasks.TryGetValue(key, out var solveTask) && solveTask.UserCancelled)

@@ -16,6 +16,9 @@ public sealed class CraftingExecutionPlan
     public bool SkipIfEnough { get; }
     public bool SkipFinalIfEnough { get; }
     public bool RetainerRestock { get; }
+    public bool CountHeld { get; }
+    public bool BuyInsteadOfWaiting { get; }
+    public bool BuyInsteadOfGathering { get; }
     public CraftingListPlan ResolvedPlan { get; private set; }
 
     internal List<CraftingListItem> Queue { get; private set; } = [];
@@ -45,13 +48,15 @@ public sealed class CraftingExecutionPlan
         SkipIfEnough = planningSnapshot.SkipIfEnough;
         SkipFinalIfEnough = planningSnapshot.SkipFinalIfEnough;
         RetainerRestock = planningSnapshot.RetainerRestock;
+        CountHeld = planningSnapshot.CountHeld;
+        (BuyInsteadOfWaiting, BuyInsteadOfGathering) = ForkLogic.ListRules.MaterialsFlags(planningSnapshot.EffectiveMaterials);
         ApplyResolvedPlan(resolvedPlan);
     }
 
     public static CraftingExecutionPlan Create(CraftingListDefinition list)
     {
         var planningSnapshot = list.CreateRetainerPlanningSnapshot();
-        var useRetainerCraftableAvailability = planningSnapshot.SkipIfEnough
+        var useRetainerCraftableAvailability = (planningSnapshot.SkipIfEnough || planningSnapshot.SkipFinalIfEnough)
             && planningSnapshot.RetainerRestock
             && AllaganTools.Enabled;
         var resolvedPlan = planningSnapshot.CreatePlan(useRetainerCraftableAvailability);
@@ -73,6 +78,19 @@ public sealed class CraftingExecutionPlan
 
     public void RefreshFromCurrentInventory()
         => ApplyResolvedPlan(_planningSnapshot.CreatePlan(false));
+
+    // fork: the same plan again, gates and bags re-read, after the player fixed something at a pause
+    public void Replan()
+        => ApplyResolvedPlan(_planningSnapshot.CreatePlan(_useRetainerCraftableAvailability));
+
+    private IReadOnlyDictionary<uint, int>? _heldBefore;
+
+    // fork: set once as a run starts, so a later refresh of the plan keeps the same baseline
+    public void SourceOnTopOf(IReadOnlyDictionary<uint, int> heldBefore)
+    {
+        _heldBefore = heldBefore;
+        Materials   = ForkLogic.QueueRules.OnTop(ResolvedPlan.Materials, _heldBefore);
+    }
 
     public Dictionary<uint, IngredientQualityDemand> BuildQualityTargetsForItems(IReadOnlyDictionary<uint, int> requestedItems)
     {
@@ -103,7 +121,7 @@ public sealed class CraftingExecutionPlan
     {
         Version++;
         ResolvedPlan = resolvedPlan;
-        Materials = [with(resolvedPlan.Materials)];
+        Materials = ForkLogic.QueueRules.OnTop(resolvedPlan.Materials, _heldBefore);
         Precrafts = [with(resolvedPlan.Precrafts)];
         RetainerConsumedCraftables = [with(resolvedPlan.RetainerConsumedCraftables)];
         IngredientDemands = [with(resolvedPlan.IngredientDemands)];

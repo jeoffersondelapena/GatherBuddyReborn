@@ -20,7 +20,7 @@ public enum MaterialSource
 
 public static class MaterialSourceClassifier
 {
-    private static HashSet<uint>? _gilVendorItems;
+    private static Dictionary<uint, List<uint>>? _gilShops;
     private static HashSet<uint>? _scripItems;
     private static HashSet<uint>? _specialCurrencyItems;
     private static HashSet<uint>? _craftableItems;
@@ -29,7 +29,7 @@ public static class MaterialSourceClassifier
 
     public static void Reset()
     {
-        _gilVendorItems = null;
+        _gilShops             = null;
         _scripItems = null;
         _specialCurrencyItems = null;
         _craftableItems = null;
@@ -41,7 +41,7 @@ public static class MaterialSourceClassifier
     {
         EnsureInitialized();
 
-        if (preferVendors && _gilVendorItems?.Contains(itemId) == true)
+        if (preferVendors && SoldOpenly(itemId))
         {
             return MaterialSource.GilVendor;
         }
@@ -55,6 +55,13 @@ public static class MaterialSourceClassifier
         {
             return MaterialSource.Fish;
         }
+
+        // fork: the order a run gets an item in (gather, craft, buy for gil), then what is left to the player
+        if (_craftableItems?.Contains(itemId) == true)
+            return MaterialSource.Craftable;
+
+        if (SoldOpenly(itemId))
+            return MaterialSource.GilVendor;
 
         if (_scripItems?.Contains(itemId) == true)
         {
@@ -71,16 +78,6 @@ public static class MaterialSourceClassifier
             return MaterialSource.Drop;
         }
 
-        if (_craftableItems?.Contains(itemId) == true)
-        {
-            return MaterialSource.Craftable;
-        }
-
-        if (_gilVendorItems?.Contains(itemId) == true)
-        {
-            return MaterialSource.GilVendor;
-        }
-
         if (_specialCurrencyItems?.Contains(itemId) == true)
         {
             return MaterialSource.SpecialCurrency;
@@ -88,6 +85,16 @@ public static class MaterialSourceClassifier
 
         return MaterialSource.Other;
     }
+
+    public static bool IsSoldForGil(uint itemId)
+    {
+        EnsureInitialized();
+        return SoldOpenly(itemId);
+    }
+
+    // fork: a shop still shut behind a quest does not make an item sold
+    private static bool SoldOpenly(uint itemId)
+        => _gilShops != null && _gilShops.TryGetValue(itemId, out var shops) && shops.Any(shop => !Vulcan.Vendors.ShopGates.Locked(shop, itemId, out _));
 
     private static void EnsureInitialized()
     {
@@ -106,7 +113,7 @@ public static class MaterialSourceClassifier
 
     private static void BuildGilVendorSet()
     {
-        _gilVendorItems = [];
+        _gilShops = new Dictionary<uint, List<uint>>();
         try
         {
             var sheet = Dalamud.GameData.GetSubrowExcelSheet<GilShopItem>();
@@ -117,13 +124,14 @@ public static class MaterialSourceClassifier
 
             foreach (var subrow in sheet.SelectMany(s => s))
             {
-                if (subrow.Item.RowId > 0)
-                {
-                    _gilVendorItems.Add(subrow.Item.RowId);
-                }
+                if (subrow.Item.RowId == 0)
+                    continue;
+                if (!_gilShops.TryGetValue(subrow.Item.RowId, out var shops))
+                    _gilShops[subrow.Item.RowId] = shops = new List<uint>();
+                if (!shops.Contains(subrow.RowId))
+                    shops.Add(subrow.RowId);
             }
-
-            GatherBuddy.Log.Debug($"[MaterialSourceClassifier] Gil vendor set: {_gilVendorItems.Count} items");
+            GatherBuddy.Log.Debug($"[MaterialSourceClassifier] Gil vendor set: {_gilShops.Count} items");
         }
         catch (Exception ex)
         {

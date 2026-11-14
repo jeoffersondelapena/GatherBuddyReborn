@@ -50,7 +50,8 @@ internal sealed partial class GatherBuddySettings
                     using var sub = M3SubGroup.Begin();
                     SettingRows.Slider("Playback volume", null, AutoCfg.SoundPlaybackVolume, 0, 100, v => AutoCfg.SoundPlaybackVolume = v);
                 }),
-                PluginToggle("Check retainer inventories", "Use Allagan Tools to check retainer inventories when doing inventory calculations.",
+                PluginToggle("Check retainer inventories", "Use Allagan Tools to check retainer inventories when doing inventory calculations. "
+                  + "A gathering run then first takes from your retainers what its lists count (fork).",
                     () => AutoCfg.CheckRetainers, v => AutoCfg.CheckRetainers = v, AllaganTools),
                 Toggle("Teleport to next timed item",
                     "Teleport to an upcoming timed node or fishing spot and wait at the aetheryte when there is nothing else to gather. "
@@ -189,7 +190,7 @@ internal sealed partial class GatherBuddySettings
 
     private unsafe void RefreshMounts()
     {
-        var current = AutoCfg.AutoGatherMountId;
+        var current = Helpers.CharacterSettings.MountId;
         if (_mounts.Count > 0 && (DateTime.UtcNow - _mountsRefreshed).TotalSeconds < 5 && _mounts.Exists(m => m.Id == current))
         {
             return;
@@ -227,13 +228,14 @@ internal sealed partial class GatherBuddySettings
     private void DrawMountSelector()
     {
         RefreshMounts();
-        var current = AutoCfg.AutoGatherMountId;
+        // fork: the mount is kept per character; the shared setting is what a character without a choice uses
+        var current = Helpers.CharacterSettings.MountId;
         var index = Math.Max(0, _mounts.FindIndex(m => m.Id == current));
-        if (M3Widgets.RowCombo("Mount", ref index, _mounts.Count, i => _mounts[i].Name, "The mount auto-gather summons.", search: true)
+        if (M3Widgets.RowCombo("Mount (per character, fork)", ref index, _mounts.Count, i => _mounts[i].Name,
+                "The mount auto-gather summons. Each character keeps its own choice.", search: true)
          && index >= 0 && index < _mounts.Count && _mounts[index].Id != current)
         {
-            AutoCfg.AutoGatherMountId = _mounts[index].Id;
-            Config.Save();
+            Helpers.CharacterSettings.MountId = _mounts[index].Id;
         }
     }
 

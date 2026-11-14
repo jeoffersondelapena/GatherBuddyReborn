@@ -18,12 +18,13 @@ using ImRaii = Dalamud.Interface.Utility.Raii.ImRaii;
 
 namespace GatherBuddy.Gui;
 
-public class CraftingListEditor
+public partial class CraftingListEditor
 {
     private sealed class QueueCacheSnapshot
     {
         public string Hash { get; init; } = string.Empty;
         public List<CraftingListItem> SortedQueue { get; init; } = [];
+        public List<string> Notes { get; init; } = [];
     }
 
     private sealed class MaterialCacheSnapshot
@@ -357,7 +358,7 @@ public class CraftingListEditor
                 changedItemIds.Add(itemId);
 
                 if (planningList.SkipIfEnough && _watchedPrecraftResultItemIds.Contains(itemId)
-                 || planningList.SkipIfEnough && planningList.SkipFinalIfEnough && _watchedOriginalResultItemIds.Contains(itemId))
+                 || planningList.SkipFinalIfEnough && _watchedOriginalResultItemIds.Contains(itemId))
                 {
                     graphAffected = true;
                 }
@@ -566,7 +567,7 @@ public class CraftingListEditor
                 _watchedInventoryItemIds.Add(itemId);
             }
 
-            var subRecipe = RecipeManager.GetRecipeForItem(itemId);
+            var subRecipe = RecipeManager.GetRecipeForItem(itemId, recipe);
             if (subRecipe.HasValue)
             {
                 CollectWatchedInventoryItems(subRecipe.Value, false, visitedRecipes);
@@ -931,59 +932,7 @@ public class CraftingListEditor
     private void DrawQueueOptionsCard()
     {
         using var card = M3Card.Begin("##queue_options_card", "Queue options", FontAwesomeIcon.SlidersH, M3.AccentFor(1));
-        var skipIfEnough = _list.SkipIfEnough;
-        if (M3Widgets.RowSwitch("Skip if already have enough##sie", ref skipIfEnough, "Leave out precrafts you already have enough of."))
-        {
-            _list.SkipIfEnough = skipIfEnough;
-            InvalidateQueueCache();
-            InvalidateMaterialCaches();
-            InvalidatePresentationCaches();
-            GatherBuddy.CraftingListManager.SaveList(_list);
-            TriggerQueueRegeneration();
-            RefreshInventoryCounts();
-        }
-
-        if (_list.SkipIfEnough)
-        {
-            using var skipOptions = M3SubGroup.Begin();
-            var skipFinalIfEnough = _list.SkipFinalIfEnough;
-            if (M3Widgets.RowSwitch("Include final crafts##sife", ref skipFinalIfEnough,
-                    "Also reduce final crafts based on how many you already have. Useful for resuming an interrupted list."))
-            {
-                _list.SkipFinalIfEnough = skipFinalIfEnough;
-                InvalidateQueueCache();
-                InvalidatePresentationCaches();
-                GatherBuddy.CraftingListManager.SaveList(_list);
-                TriggerQueueRegeneration();
-            }
-        }
-
-        var quickSynthAll = _list.QuickSynthAll;
-        if (M3Widgets.RowSwitch("Quick synth all##qsa", ref quickSynthAll, "Force quick synthesis on eligible items in this list."))
-        {
-            _list.QuickSynthAll = quickSynthAll;
-            SaveListAndRefresh(true);
-        }
-
-        if (_list.QuickSynthAll)
-        {
-            using var quickSynthOptions = M3SubGroup.Begin();
-            var quickSynthAllPreferNQ = _list.QuickSynthAllPreferNQ;
-            if (M3Widgets.RowSwitch("Prefer NQ##qsapnq", ref quickSynthAllPreferNQ,
-                    "Turn on quick synthesis' 'Synthesize NQ items only' option for these crafts."))
-            {
-                _list.QuickSynthAllPreferNQ = quickSynthAllPreferNQ;
-                SaveListAndRefresh(true);
-            }
-
-            var quickSynthAllPrecraftsOnly = _list.QuickSynthAllPrecraftsOnly;
-            if (M3Widgets.RowSwitch("Precrafts only##qsapo", ref quickSynthAllPrecraftsOnly,
-                    "Apply Quick synth all and Prefer NQ only to generated precrafts, leaving the final items unchanged."))
-            {
-                _list.QuickSynthAllPrecraftsOnly = quickSynthAllPrecraftsOnly;
-                SaveListAndRefresh(true);
-            }
-        }
+        DrawForkQueueOptions();
 
         var allaganEnabled = AllaganTools.Enabled;
         var retainerRestock = _list.RetainerRestock;
@@ -996,6 +945,9 @@ public class CraftingListEditor
             _list.RetainerRestock = retainerRestock;
             SaveListAndRefresh(true);
         }
+
+        M3Widgets.Divider(4f);
+        DrawSourcing();
     }
 
     private void SaveListAndRefresh(bool regenerateMaterials)
@@ -1073,11 +1025,21 @@ public class CraftingListEditor
         M3Widgets.NumberField("##quantity", ref _searchQuantity, searchQtyWidth, 1, 1);
         Ui.TrackActiveInput(ref _activeSearchQuantityInputId, prevSearchActiveId);
         M3Tooltip.Hovered("How many times to craft it");
+        // fork: a recipe that makes several per craft says what the crafts come to
+        var addPerCraft = _selectedRecipe is { } adding ? Math.Max(1, (int)adding.AmountResult) : 1;
+        if (ForkLogic.TextRules.Yield(_searchQuantity, addPerCraft) is { } addYield)
+        {
+            ImGui.SameLine(0, M3.Space1);
+            Ui.RowText(addYield, M3Widgets.NumberFieldHeight, M3TextStyle.Muted);
+            M3Tooltip.Hovered(ForkLogic.TextRules.YieldTip(_searchQuantity, addPerCraft));
+        }
+
         ImGui.SameLine(0, M3.Space2);
 
         var canAdd = _selectedRecipe != null;
         var tooltip = canAdd
             ? $"Add {_recipeLabels.GetValueOrDefault(_selectedRecipe!.Value.RowId, "it")} x{_searchQuantity} to the list"
+              + (addPerCraft > 1 ? $" ({_searchQuantity} craft(s) \u2192 {_searchQuantity * addPerCraft} items)" : "")
             : "Pick a recipe first";
         var clicked = M3Widgets.Button("##addRecipeBtn", "Add to list", M3ButtonStyle.Filled, FontAwesomeIcon.Plus, enabled: canAdd, tooltip: tooltip);
         if (!clicked && canAdd && ImGui.IsItemHovered() && ImGui.IsMouseReleased(ImGuiMouseButton.Left))
@@ -1483,10 +1445,9 @@ public class CraftingListEditor
     private void DrawQueueRow(QueueDisplayRow row, CraftingListDefinition planningList, float rowHeight)
     {
         var s = M3.Scheme;
-        var willBeSkipped = planningList.SkipIfEnough
-            && (!row.IsOriginalRecipe
-                ? WillBeSkippedDueToInventory(row.Recipe)
-                : planningList.SkipFinalIfEnough && row.Quantity == 0);
+        var willBeSkipped = !row.IsOriginalRecipe
+            ? planningList.SkipIfEnough && WillBeSkippedDueToInventory(row.Recipe)
+            : planningList.SkipFinalIfEnough && row.Quantity == 0;
 
         using var id = ImRaii.PushId(row.QueueIndex);
         var width = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
@@ -1571,7 +1532,7 @@ public class CraftingListEditor
                 {
                     picked = row.IsOriginalRecipe
                         ? DrawFinalJobChoices(row.Recipe.RowId, altRecipes)
-                        : DrawPrecraftJobChoices(resultItemId, altRecipes);
+                        : DrawPrecraftJobChoices(resultItemId, altRecipes, row.Recipe.RowId);
                 }
             }
 
@@ -1587,7 +1548,7 @@ public class CraftingListEditor
             var recipeOptions = planningList.GetRecipeOptions(row.Recipe.RowId, row.IsOriginalRecipe);
             if (M3Menu.Item("##queue_quick_synth", "Quick synthesis", FontAwesomeIcon.FastForward, !row.ForceQuickSynth, row.EffectiveQuickSynth,
                     tooltip: row.ForceQuickSynth
-                        ? "Forced on by Quick Synth All for this recipe. Disable the list-level override to edit the per-item quick synth setting."
+                        ? "Forced on by Quick Synth Precrafts for this recipe. Disable the list-level override to edit the per-item quick synth setting."
                         : "Use quick synthesis for this recipe (NQ only)"))
             {
                 _list.SetRecipeQuickSynth(row.Recipe.RowId, !recipeOptions.NQOnly, row.IsOriginalRecipe);
@@ -1629,12 +1590,12 @@ public class CraftingListEditor
         return picked;
     }
 
-    private bool DrawPrecraftJobChoices(uint resultItemId, IReadOnlyList<Recipe> altRecipes)
+    private bool DrawPrecraftJobChoices(uint resultItemId, IReadOnlyList<Recipe> altRecipes, uint plannedRecipeId)
     {
         var picked = false;
         var activeRecipeId = _list.PrecraftRecipeOverrides.TryGetValue(resultItemId, out var overrideRecipeId)
             ? overrideRecipeId
-            : altRecipes[0].RowId;
+            : plannedRecipeId;
         foreach (var alt in altRecipes)
         {
             var isCurrent = alt.RowId == activeRecipeId;
@@ -1809,6 +1770,13 @@ public class CraftingListEditor
             _rowTags.Add(new RowTag("Skipped", s.Error, "Skipped in the queue"));
         }
 
+        // fork: a recipe that makes several per craft says what the crafts come to
+        var perCraft = Math.Max(1, (int)row.Recipe.AmountResult);
+        if (ForkLogic.TextRules.Yield(item.Quantity, perCraft) is { } yieldText)
+        {
+            _rowTags.Add(new RowTag(yieldText, s.OnSurfaceVariant, ForkLogic.TextRules.YieldTip(item.Quantity, perCraft)));
+        }
+
         var nameColor = skipping ? M3.Alpha(s.OnSurfaceVariant, 0.7f) : s.OnSurface;
         var tooltip = DrawRowContent(drawList, min, max, hovered, row.RaphaelAssessment, row.Validation, null, 0f, row.ItemName, null, nameColor,
             skipping, row.Recipe);
@@ -1834,7 +1802,8 @@ public class CraftingListEditor
 
         Ui.TrackActiveInput(ref _activeRecipeQuantityInputId, prevActiveId);
 
-        M3Tooltip.Hovered("Click - or + to change it by 1.\nHold Ctrl for 10, Shift for 100.");
+        M3Tooltip.Hovered("Click - or + to change it by 1.\nHold Ctrl for 10, Shift for 100."
+          + (perCraft > 1 ? "\n" + ForkLogic.TextRules.YieldTip(item.Quantity, perCraft) : ""));
 
         ImGui.SameLine(0, gap);
         ImGui.SetCursorScreenPos(new Vector2(ImGui.GetCursorScreenPos().X, top.Y + (rowHeight - buttonSize) * 0.5f));
@@ -2111,7 +2080,9 @@ public class CraftingListEditor
         {
             $"SkipIfEnough:{planningList.SkipIfEnough}",
             $"SkipFinalIfEnough:{planningList.SkipFinalIfEnough}",
-            $"RetainerRestock:{planningList.RetainerRestock}"
+            $"RetainerRestock:{planningList.RetainerRestock}",
+            $"AimForHq:{planningList.AimForHq}:{string.Join(',', planningList.TriedToday())}",
+            $"Buy:{planningList.BuyPrecrafts}:{planningList.BuyFinals}:{planningList.QuickSynthAll}:{planningList.QuickSynthAllPrecraftsOnly}",
         };
         foreach (var item in planningList.Recipes)
         {
@@ -2136,6 +2107,7 @@ public class CraftingListEditor
         {
             Hash = hash,
             SortedQueue = BuildDisplayQueue(plan),
+            Notes = PlanNotes(plan),
         };
 
     private static MaterialCacheSnapshot BuildMaterialCacheSnapshot(CraftingListDefinition planningList, string hash)
@@ -2171,7 +2143,7 @@ public class CraftingListEditor
             ConsumeFinalAvailability: true));
 
     private static bool ShouldUseRetainerCraftablePlanning(CraftingListDefinition planningList)
-        => planningList.SkipIfEnough && planningList.RetainerRestock && AllaganTools.Enabled;
+        => (planningList.SkipIfEnough || planningList.SkipFinalIfEnough) && planningList.RetainerRestock && AllaganTools.Enabled;
 
     private MaterialCacheSnapshot EnsureMaterialCache(string hash)
     {

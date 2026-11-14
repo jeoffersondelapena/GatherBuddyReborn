@@ -1,5 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using GatherBuddy.AutoGather;
 using GatherBuddy.AutoGather.Extensions;
 using GatherBuddy.AutoGather.Helpers;
 using GatherBuddy.AutoGather.Lists;
@@ -19,6 +20,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
+using GatherBuddy.Helpers;
 using ImRaii = Dalamud.Interface.Utility.Raii.ImRaii;
 
 namespace GatherBuddy.Gui;
@@ -371,6 +373,41 @@ public partial class Interface
             "Remove enabled items from this list once your inventory reaches their quantity.",
             list.RemoveCompletedItems, v => _plugin.AutoGatherListsManager.SetRemoveCompletedItems(list, v));
 
+        // fork: first what a run includes, then how it gets it, as on a crafting list
+        DrawAutoGatherListOption("Skip Logged Items (fork)##list",
+            "Skip items this character has already gathered or caught, according to the gathering and fishing logs.",
+            list.SkipLoggedItems, v => _plugin.AutoGatherListsManager.SetSkipLoggedItems(list, v));
+        const string master = "Works with 'Buy From Vendors (fork)' on, on the fork's page in the settings.";
+        var switchState = Crafting.CraftingListDefinition.Master;
+        var locked      = switchState != ForkLogic.VendorRuns.AsListsSay;
+        var byMaster    = switchState == ForkLogic.VendorRuns.Off ? ForkChoice.ByMasterOff : locked ? ForkChoice.ByMasterEverything : "";
+        if (switchState == ForkLogic.VendorRuns.Off)
+            ForkChoice.Note(ForkChoice.MasterOff);
+        else if (locked)
+            ForkChoice.Note(ForkChoice.MasterEverything);
+        ForkChoice.Draw("Items", "items",
+            (int)ForkLogic.ListRules.EffectiveMaterials(switchState, ForkLogic.ListRules.MaterialsOf(list.BuyInsteadOfWaiting, list.BuyInsteadOfGathering)),
+        [
+            new("Gather all, waiting for windows", "Every item is gathered, waiting for a time or weather window when it has one, which a log list "
+              + "needs, since an item bought is never logged.\nFormerly 'Buy Instead of Waiting (fork)' off." + byMaster, !locked),
+            new("Buy instead of waiting", "An item only a time or weather window gives is bought from a gil vendor before gathering, when one sells it, "
+              + "instead of waiting for the window; the rest is gathered.\nFormerly 'Buy Instead of Waiting (fork)'. " + master + byMaster, !locked),
+            new("Buy instead of gathering", "Every item a gil vendor sells is bought before gathering, window or not; what no vendor sells is gathered. "
+              + "A bought item is never logged.\nFormerly 'Buy Instead of Gathering Too (fork)'. " + master + byMaster, !locked),
+        ], i =>
+        {
+            var (waiting, gathering) = ForkLogic.ListRules.MaterialsFlags((ForkLogic.Materials)i);
+            _plugin.AutoGatherListsManager.SetBuyInsteadOfWaiting(list, waiting);
+            _plugin.AutoGatherListsManager.SetBuyInsteadOfGathering(list, gathering);
+        }, () => DrawAutoGatherListOption("Get Only Missing Items (fork)##list",
+            "On: an item is done once your bags (and your retainers, with Check Retainer Inventories on) hold its amount, as GatherBuddy "
+          + "always did, and a run first takes what your retainers hold. Off: the run gathers the amount on top of what your bags held when it "
+          + "started, so a log list still gathers an item you have not logged though you hold some.\n"
+          + "Formerly 'Count Items Already Held (fork)'. On a crafting list the same option is 'Get Only Missing Materials (fork)'.",
+            list.CountHeld, v => _plugin.AutoGatherListsManager.SetCountHeld(list, v)));
+        if (Helpers.GcMissions.NoteFor(list.Name) is { } missionNote)
+            ForkChoice.Note(missionNote);
+
         if (!ReferenceEquals(_autoGatherListsCache.ItemFilterList, list))
         {
             _autoGatherListsCache.ItemFilterList = list;
@@ -660,6 +697,59 @@ public partial class Interface
                 compact ? null : $"Status: {status}"))
         {
             GatherBuddy.AutoGather.Enabled = enabled;
+        }
+
+        DrawForkGatherPause();
+    }
+
+    // fork: the ways out of a paused gathering run
+    private static void DrawForkGatherPause()
+    {
+        if (GatherPause.Paused)
+        {
+            if (M3Widgets.Button("##gather_resume", "Resume", M3ButtonStyle.Tonal, FontAwesomeIcon.Play,
+                    tooltip: "Gather the rest. Switch Auto-Gather off to end the run instead (fork)."))
+            {
+                GatherPause.Resume();
+            }
+
+            return;
+        }
+
+        if (GatherBuyStage.Paused)
+        {
+            if (M3Widgets.Button("##gather_resume_buying", "Resume", M3ButtonStyle.Tonal, FontAwesomeIcon.Play,
+                    tooltip: "Try buying the rest again (fork)."))
+            {
+                GatherBuyStage.Resume();
+            }
+
+            ImGui.SameLine();
+            if (M3Widgets.Button("##gather_skip_buying", ForkLogic.TextRules.SkipBuying, M3ButtonStyle.Tonal,
+                    tooltip: "Go on without buying: the run gathers those items instead, waiting where one needs a time or weather window."))
+            {
+                GatherBuyStage.Skip();
+            }
+
+            return;
+        }
+
+        if (!Crafting.RetainerStage.Gathering.Paused)
+        {
+            return;
+        }
+
+        if (M3Widgets.Button("##gather_resume_retainers", "Resume", M3ButtonStyle.Tonal, FontAwesomeIcon.Play,
+                tooltip: "Try taking from your retainers again (fork)."))
+        {
+            Crafting.RetainerStage.Gathering.Resume();
+        }
+
+        ImGui.SameLine();
+        if (M3Widgets.Button("##gather_skip_retainers", ForkLogic.TextRules.SkipRetainers, M3ButtonStyle.Tonal,
+                tooltip: "Go on without what your retainers hold: the run gathers the full amounts into your bags instead."))
+        {
+            Crafting.RetainerStage.Gathering.Skip();
         }
     }
 

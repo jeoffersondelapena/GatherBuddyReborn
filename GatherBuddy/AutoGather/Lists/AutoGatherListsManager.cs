@@ -1,3 +1,9 @@
+using Dalamud.Plugin.Services;
+using GatherBuddy.Classes;
+using GatherBuddy.AutoGather.Extensions;
+using GatherBuddy.ForkLogic;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using System.Linq;
 using GatherBuddy.Interfaces;
 using GatherBuddy.Plugin;
 using Newtonsoft.Json;
@@ -31,6 +37,16 @@ public partial class AutoGatherListsManager : IDisposable
     public event Action? ActiveItemsChanged;
 
     private const string FileName = "auto_gather_lists.json";
+    public const  string TemporaryListName = "Crafting Materials (Auto-Generated)";
+
+    private const string NoState = "<none>";
+
+    private string? _sharedJson;
+    private string? _stateFor = NoState;
+    private bool    _stateBroken;
+
+    // lists a crafting run switched off for its own gathering; they stay on in the character's file
+    public HashSet<AutoGatherList> PausedByRun { get; } = [];
     private const string FileNameFallback = "gather_window.json";
 
     private readonly FileSystem<AutoGatherList> _fileSystem;
@@ -52,21 +68,83 @@ public partial class AutoGatherListsManager : IDisposable
         => _fallbackItems.AsReadOnly();
 
     internal bool UsesRetainerInventory(IGatherable item)
-        => !_localInventoryActiveItems.Contains(item);
+        => CountsRetainers(item) && !Crafting.RetainerStage.Gathering.Skipped;
+
+    private bool CountsRetainers(IGatherable item)
+        => !_localInventoryActiveItems.Contains(item) && !_onTopActiveItems.Contains(item);
+
+    // fork: what a gathering run buys first: of each item a gil vendor sells, the share of the lists that buy it
+    // the master switch on the fork page can forbid buying or buy whatever is sold, whatever a list says
+    private static bool Buys(bool insteadOfWaiting, bool insteadOfGathering, bool waits)
+    {
+        var (waiting, gathering) = ListRules.MaterialsFlags(ListRules.EffectiveMaterials(Crafting.CraftingListDefinition.Master,
+            ListRules.MaterialsOf(insteadOfWaiting, insteadOfGathering)));
+        return GatherRules.Buys(waiting, gathering, waits);
+    }
+
+    internal List<(uint ItemId, uint Target)> BuyTargets()
+    {
+        var targets = new List<(uint, uint)>();
+        foreach (var (item, quantity) in _activeItems)
+        {
+            var toBuy = GatherRules.ToBuy(Missing(item, quantity), _keptForGathering.GetValueOrDefault(item));
+            if (!GatherRules.BuyInstead(Crafting.MaterialSourceClassifier.IsSoldForGil(item.ItemId), toBuy))
+                continue;
+
+            targets.Add((item.ItemId, (uint)(Vulcan.Vendors.VendorBuyListManager.HeldCount(item.ItemId) + toBuy)));
+        }
+
+        return targets;
+    }
+
+    private static bool Waits(IGatherable item)
+        => GatherRules.Waits(item is Classes.Gatherable ? item.InternalLocationId : null, item is Classes.Fish ? item.InternalLocationId : null,
+            Helpers.Diadem.ApprovedToRawItemIds.ContainsKey(item.ItemId));
+
+    internal Dictionary<uint, int> RetainerTargets()
+        => _activeItems.Where(i => CountsRetainers(i.Item))
+            .GroupBy(i => i.Item.ItemId)
+            .ToDictionary(g => g.Key, g => (int)Math.Min(g.Sum(i => (long)i.Quantity), int.MaxValue));
+
+    // fork: an on-top item's baseline is the bags alone, so retainer stock never counts for it
+    private readonly HashSet<IGatherable> _onTopActiveItems = [];
+    private readonly Dictionary<IGatherable, uint> _keptForGathering = new();
+    private readonly Dictionary<uint, int> _heldAtStart = new();
+
+    internal void ForgetHeldAtStart()
+        => _heldAtStart.Clear();
+
+    internal int? HeldAtStart(IGatherable item)
+    {
+        if (!_onTopActiveItems.Contains(item))
+            return null;
+        if (!_heldAtStart.TryGetValue(item.ItemId, out var held))
+            _heldAtStart[item.ItemId] = held = item.GetInventoryCount();
+        return held;
+    }
+
+    internal bool StillNeeded(IGatherable item, uint quantity)
+        => GatherRules.StillNeeded(item.GetTotalCount(UsesRetainerInventory(item)), HeldAtStart(item), quantity);
+
+    internal int Missing(IGatherable item, uint quantity)
+        => GatherRules.Missing(item.GetTotalCount(UsesRetainerInventory(item)), HeldAtStart(item), quantity);
 
     public AutoGatherListsManager()
     {
         _fileSystem = new FileSystem<AutoGatherList>();
         _fileSystem.Changed += OnFileSystemChanged;
+        Dalamud.Framework.Update += OnUpdate;
     }
 
-    private AutoGatherListsManager(AutoGatherList.Config[] configs)
+    private AutoGatherListsManager(AutoGatherList.Config[] configs, string rawText)
     {
         _fileSystem = new FileSystem<AutoGatherList>();
         var change = false;
 
         foreach (var cfg in configs)
         {
+            if (cfg.Name == TemporaryListName)
+                continue;
             change |= AutoGatherList.FromConfig(cfg, out var list);
 
             var folderPath = string.IsNullOrEmpty(list.FolderPath) ? string.Empty : list.FolderPath;
@@ -96,13 +174,74 @@ public partial class AutoGatherListsManager : IDisposable
             }
         }
 
+        ApplyCharacterState(CharacterListState.Key());
+        var normalized = SharedJson(SharedLists());
+        if (normalized == rawText || ListStateRules.SameJson(normalized, rawText))
+            _sharedJson = normalized;
         if (change)
         {
             Save();
         }
 
         _fileSystem.Changed += OnFileSystemChanged;
+        Dalamud.Framework.Update += OnUpdate;
         SetActiveItems();
+    }
+
+    private List<AutoGatherList> SharedLists()
+    {
+        var lists = _fileSystem.Values.Where(l => l.Name != TemporaryListName).ToList();
+        foreach (var list in lists)
+            if (_fileSystem.TryGetValue(list, out var leaf))
+                list.FolderPath = leaf.Parent.IsRoot ? string.Empty : leaf.Parent.FullName();
+        return lists;
+    }
+
+    // on/off is the run, so it is kept per character; everything else, ticks included, is the list
+    private static string SharedJson(IEnumerable<AutoGatherList> lists)
+        => JsonConvert.SerializeObject(lists.Select(l => new AutoGatherList.Config(l) { Enabled = false }), Formatting.Indented);
+
+    private void ApplyCharacterState(string? key)
+    {
+        var state = key == null ? null : CharacterListState.Load(key);
+        foreach (var list in SharedLists())
+        {
+            list.Enabled = ListStateRules.For(state, CharacterListState.KeyOf(list)).Enabled;
+        }
+
+        PausedByRun.Clear();
+        _stateFor    = key;
+        _stateBroken = false;
+    }
+
+    private void SaveCharacterState(IEnumerable<AutoGatherList> lists)
+    {
+        var key = CharacterListState.Key();
+        if (_stateBroken || !ListStateRules.MayWrite(_stateFor, key))
+            return;
+
+        CharacterListState.Save(key!, ListStateRules.Capture(lists.Select(l => new ListStateRules.ListView(
+            CharacterListState.KeyOf(l), l.Enabled || PausedByRun.Contains(l)))));
+    }
+
+    // checked every frame: a missed or early login event must not leave one character's lists under another's name
+    private void OnUpdate(IFramework framework)
+    {
+        var key = CharacterListState.Key();
+        if (key == _stateFor)
+            return;
+
+        try
+        {
+            ApplyCharacterState(key);
+            SetActiveItems();
+        }
+        catch (Exception e)
+        {
+            _stateFor    = key;
+            _stateBroken = true;
+            GatherBuddy.Log.Error($"[CharacterListState] list state not applied, this character's file is left alone until the next login:\n{e}");
+        }
     }
 
     private void OnFileSystemChanged(FileSystemChangeType type, FileSystem<AutoGatherList>.IPath changedObject, FileSystem<AutoGatherList>.IPath? previousParent, FileSystem<AutoGatherList>.IPath? newParent)
@@ -125,45 +264,64 @@ public partial class AutoGatherListsManager : IDisposable
     }
 
     public void Dispose()
-    { }
+    {
+        Dalamud.Framework.Update -= OnUpdate;
+    }
+
+    // the gathering and fishing logs of the logged-in character
+    private static bool IsLogged(IGatherable item)
+        => item switch
+        {
+            Gatherable g => QuestManager.IsGatheringItemGathered((ushort)g.GatheringId),
+            Fish f       => GatherBuddy.FishLog?.IsUnlocked(f) ?? false,
+            _            => false,
+        };
+
+    private static readonly List<string> _skippedAsLogged = [];
+
+    private static bool SkipAsLogged(IGatherable item)
+    {
+        if (!IsLogged(item))
+            return false;
+        _skippedAsLogged.Add(item.Name[GatherBuddy.Language]);
+        return true;
+    }
+
+    // one line per refresh, so the always-on log stays readable
+    private static void ReportSkippedAsLogged()
+    {
+        if (_skippedAsLogged.Count == 0)
+            return;
+        var shown = string.Join(", ", _skippedAsLogged.Take(12)) + (_skippedAsLogged.Count > 12 ? $", +{_skippedAsLogged.Count - 12} more" : "");
+        GatherBuddy.Log.Information($"[AutoGather] Skip Logged Items left out {_skippedAsLogged.Count} item(s) already in the log: {shown}");
+        _skippedAsLogged.Clear();
+    }
 
     public void SetActiveItems(bool removeCompletedItems = false)
     {
         if (removeCompletedItems && RemoveCompletedItemsFromEnabledLists())
-        {
             Save();
-        }
-
         _activeItems.Clear();
         _fallbackItems.Clear();
         _localInventoryActiveItems.Clear();
+        _onTopActiveItems.Clear();
+        _keptForGathering.Clear();
 
-        var totals = new Dictionary<(IGatherable Item, bool Fallback), (long Quantity, bool UsesRetainerInventory)>();
-        foreach (var path in _fileSystem.Root.GetAllDescendants(SortMode))
+        var items = _fileSystem.Root.GetAllDescendants(SortMode)
+            .OfType<FileSystem<AutoGatherList>.Leaf>()
+            .Select(leaf => leaf.Value)
+            .Where(l => l.Enabled)
+            .SelectMany(l => l.Items.Select(i => (Item: i, Quantity: l.Quantities[i], l.Fallback, ItemEnabled: l.EnabledItems[i], l.UsesRetainerInventory, l.SkipLoggedItems, l.CountHeld, l.BuyInsteadOfWaiting, l.BuyInsteadOfGathering)))
+            .Where(i => i.ItemEnabled && !(i.SkipLoggedItems && SkipAsLogged(i.Item)))
+            .GroupBy(i => (i.Item, i.Fallback))
+            .Select(x => (x.Key.Item, Quantity: (uint)Math.Min(x.Sum(g => g.Quantity), uint.MaxValue), x.Key.Fallback, UsesRetainerInventory: x.All(g => g.UsesRetainerInventory),
+                OnTop: x.Any(g => !g.CountHeld),
+                KeptForGathering: (uint)Math.Min(x.Where(g => !Buys(g.BuyInsteadOfWaiting, g.BuyInsteadOfGathering, Waits(x.Key.Item)))
+                    .Sum(g => (long)g.Quantity), uint.MaxValue)));
+
+        ReportSkippedAsLogged();
+        foreach (var (item, quantity, fallback, usesRetainerInventory, onTop, keptForGathering) in items)
         {
-            if (path is not FileSystem<AutoGatherList>.Leaf { Value: { Enabled: true } list })
-            {
-                continue;
-            }
-
-            foreach (var listItem in list.Items)
-            {
-                var listQuantity = list.Quantities[listItem];
-                if (!list.EnabledItems[listItem])
-                {
-                    continue;
-                }
-
-                ref var total = ref CollectionsMarshal.GetValueRefOrAddDefault(totals, (listItem, list.Fallback), out var exists);
-                total = exists
-                    ? (total.Quantity + listQuantity, total.UsesRetainerInventory && list.UsesRetainerInventory)
-                    : (listQuantity, list.UsesRetainerInventory);
-            }
-        }
-
-        foreach (var ((item, fallback), (totalQuantity, usesRetainerInventory)) in totals)
-        {
-            var quantity = (uint)Math.Min(totalQuantity, uint.MaxValue);
             if (fallback)
             {
                 _fallbackItems.Add((item, quantity));
@@ -171,10 +329,11 @@ public partial class AutoGatherListsManager : IDisposable
             else
             {
                 if (!usesRetainerInventory)
-                {
                     _localInventoryActiveItems.Add(item);
-                }
-
+                if (onTop)
+                    _onTopActiveItems.Add(item);
+                if (keptForGathering > 0)
+                    _keptForGathering[item] = keptForGathering;
                 _activeItems.Add((item, quantity));
             }
         }
@@ -193,17 +352,15 @@ public partial class AutoGatherListsManager : IDisposable
 
         try
         {
-            List<AutoGatherList> allLists = [.. _fileSystem.Values];
-            foreach (var list in allLists)
+            var lists = SharedLists();
+            var text  = SharedJson(lists);
+            if (text != _sharedJson)
             {
-                if (_fileSystem.TryGetValue(list, out var leaf))
-                {
-                    list.FolderPath = leaf.Parent.IsRoot ? string.Empty : leaf.Parent.FullName();
-                }
+                SafeFile.Write(file.FullName, text);
+                _sharedJson = text;
             }
 
-            var text = JsonConvert.SerializeObject(allLists.ConvertAll(p => new AutoGatherList.Config(p)), Formatting.Indented);
-            File.WriteAllText(file.FullName, text);
+            SaveCharacterState(lists);
         }
         catch (Exception e)
         {
@@ -223,12 +380,10 @@ public partial class AutoGatherListsManager : IDisposable
         {
             try
             {
-                var text = File.ReadAllText(file.FullName);
+                var text = SafeFile.Read(file.FullName);
                 var configs = JsonConvert.DeserializeObject<AutoGatherList.Config[]>(text);
                 if (configs != null)
-                {
-                    return new AutoGatherListsManager(configs);
-                }
+                    return new AutoGatherListsManager(configs, text);
             }
             catch (Exception e)
             {

@@ -78,6 +78,9 @@ public partial class Configuration : IPluginConfiguration
     public VulcanRepairConfig VulcanRepairConfig { get; set; } = new();
     public VulcanMateriaConfig VulcanMateriaConfig { get; set; } = new();
     public VulcanRetainerBellConfig VulcanRetainerBellConfig { get; set; } = new();
+    public bool VulcanBuyBeforeGathering { get; set; } = true;
+    public bool VulcanBuyEverythingSold { get; set; } = false;
+    public bool SprintWhenWalking { get; set; } = true;
     public int VulcanExecutionDelayMs { get; set; } = 300;
     public bool VulcanContextMenuEntries { get; set; } = true;
     public bool ShowRecipeBrowserTooltips { get; set; } = true;
@@ -529,9 +532,13 @@ public class VulcanRepairConfig
     public bool Enabled { get; set; } = true;
     public int RepairThreshold { get; set; } = 10;
     public bool PrioritizeNPCRepair { get; set; } = true;
+    public bool DarkMatterOnly { get; set; } = true;
 
     [JsonIgnore]
     public RepairNPCData? PreferredRepairNPC { get; set; } = null;
 
     public uint PreferredRepairNPCDataId { get; set; } = 0;
+
+    public bool RepairAfterRun { get; set; } = true;
+    public int AfterRunThreshold { get; set; } = 50;
 }

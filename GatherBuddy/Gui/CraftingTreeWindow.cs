@@ -652,7 +652,7 @@ public class CraftingTreeWindow : M3PanelWindow
             }
 
             var totalNeeded = ingredientPerCraft * craftCount;
-            var subRecipe = ResolveSubRecipe(list, ingredientItemId);
+            var subRecipe = ResolveSubRecipe(list, ingredientItemId, recipe);
             if (subRecipe.HasValue)
             {
                 var subRecipeYield = (int)subRecipe.Value.AmountResult;
@@ -698,7 +698,7 @@ public class CraftingTreeWindow : M3PanelWindow
         }
     }
 
-    private static Recipe? ResolveSubRecipe(CraftingListDefinition list, uint itemId)
+    private static Recipe? ResolveSubRecipe(CraftingListDefinition list, uint itemId, Recipe parent)
     {
         if (list.PrecraftRecipeOverrides.TryGetValue(itemId, out var overrideId))
         {
@@ -708,7 +708,7 @@ public class CraftingTreeWindow : M3PanelWindow
                 return overrideRecipe;
             }
         }
-        return RecipeManager.GetRecipeForItem(itemId);
+        return RecipeManager.GetRecipeForItem(itemId, parent);
     }
 
     private static string ResolveCrafterName(Recipe recipe)

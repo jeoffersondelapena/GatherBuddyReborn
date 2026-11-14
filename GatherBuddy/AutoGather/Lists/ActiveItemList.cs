@@ -6,6 +6,7 @@ using GatherBuddy.AutoGather.Helpers;
 using GatherBuddy.Classes;
 using GatherBuddy.Config;
 using GatherBuddy.Enums;
+using GatherBuddy.ForkLogic;
 using GatherBuddy.Helpers;
 using GatherBuddy.Interfaces;
 using GatherBuddy.Plugin;
@@ -18,11 +19,13 @@ using System.Collections.ObjectModel;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using EnhancedCurrentWeather = GatherBuddy.SeFunctions.EnhancedCurrentWeather;
+using System.Linq;
 namespace GatherBuddy.AutoGather.Lists
 {
     internal sealed class ActiveItemList : IEnumerable<GatherTarget>, IDisposable
     {
         private readonly List<GatherTarget> _gatherableItems = [];
+        private readonly List<(IGatherable Item, GatheringNode Node)> _outOfReach    = [];
         private readonly AutoGatherListsManager _listsManager;
         private readonly AutoGather _autoGather;
         private readonly Dictionary<uint, int> _teleportationCosts = [];
@@ -57,6 +60,12 @@ namespace GatherBuddy.AutoGather.Lists
 
         public bool IsCloudedNodeConsumed
             => _consumedCloudedNode;
+
+        public IReadOnlyList<(IGatherable Item, GatheringNode Node)> OutOfReach
+            => _outOfReach;
+
+        public int StillNeeded
+            => _listsManager.ActiveItems.Count(NeedsGathering);
 
         public bool IsInitialized
             => _lastUpdateTime != TimeStamp.MinValue;
@@ -164,7 +173,7 @@ namespace GatherBuddy.AutoGather.Lists
         private bool NeedsGathering((IGatherable item, uint quantity) value)
         {
             var (item, quantity) = value;
-            return item.GetTotalCount(_listsManager.UsesRetainerInventory(item)) < quantity && CheckOvercap(item);
+            return _listsManager.StillNeeded(item, quantity) && CheckOvercap(item);
         }
 
         private bool NeedsGathering(GatherTarget target)
@@ -387,9 +396,9 @@ namespace GatherBuddy.AutoGather.Lists
         /// </summary>
         private void UpdateItemsToGather()
         {
-            // Items are unlocked in tiers of 5 levels, so we round up to the nearest 5.
-            var minerLevel = (DiscipleOfLand.MinerLevel + 5) / 5 * 5;
-            var botanistLevel = (DiscipleOfLand.BotanistLevel + 5) / 5 * 5;
+            // fork: upstream's (level + 5) / 5 * 5 sent a level 25 gatherer to level 30 nodes the game does not show it
+            var minerLevel = GatherLevelRules.Reach(DiscipleOfLand.MinerLevel);
+            var botanistLevel = GatherLevelRules.Reach(DiscipleOfLand.BotanistLevel);
             var adjustedServerTime = _lastUpdateTime;
             var territoryId = _lastTerritoryId;
             var weatherId = _lastWeatherId;
@@ -577,6 +586,7 @@ namespace GatherBuddy.AutoGather.Lists
 
             _gatherableItems.AddRange(ApplyFishPriorityOrdering(targets, adjustedServerTime));
             LogFishPriorityOrder(adjustedServerTime);
+            NoteOutOfReach(minerLevel, botanistLevel);
 
             GatherBuddy.Log.Verbose($"Gatherable items: ({_gatherableItems.Count}): {string.Join(", ", _gatherableItems.ConvertAll(x => x.Item.Name.ToString()))}.");
         }
@@ -640,6 +650,28 @@ namespace GatherBuddy.AutoGather.Lists
                 AetherytePreference.Cost => GetTeleportationCost(location),
                 _ => 0
             };
+
+        // fork: what the level filter alone kept out, so a run that stops on it can say so
+        private void NoteOutOfReach(int minerLevel, int botanistLevel)
+        {
+            _outOfReach.Clear();
+            foreach (var entry in _listsManager.ActiveItems)
+            {
+                if (!NeedsGathering(entry) || _gatherableItems.Any(t => t.Item == entry.Item))
+                    continue;
+
+                var nodes = entry.Item.Locations.OfType<GatheringNode>().ToList();
+                if (nodes.Count == 0 || nodes.Any(n => n.GatheringType.ToGroup() switch
+                    {
+                        GatheringType.Miner    => n.Level <= minerLevel,
+                        GatheringType.Botanist => n.Level <= botanistLevel,
+                        _                      => true,
+                    }))
+                    continue;
+
+                _outOfReach.Add((entry.Item, nodes.MinBy(n => n.Level)!));
+            }
+        }
 
         private ILocation CorrectForPredatorLocation(IGatherable item, ILocation location)
         {
