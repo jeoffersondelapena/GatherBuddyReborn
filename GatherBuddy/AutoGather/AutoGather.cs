@@ -21,6 +21,7 @@ using GatherBuddy.Crafting;
 using GatherBuddy.CustomInfo;
 using GatherBuddy.Data;
 using GatherBuddy.Enums;
+using GatherBuddy.ForkLogic;
 using GatherBuddy.Helpers;
 using GatherBuddy.Plugin;
 using GatherBuddy.SeFunctions;
@@ -37,6 +38,7 @@ using Fish = GatherBuddy.Classes.Fish;
 using GatheringType = GatherBuddy.Enums.GatheringType;
 using NodeType = GatherBuddy.Enums.NodeType;
 using ObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
+using System.Linq;
 
 namespace GatherBuddy.AutoGather
 {
@@ -408,6 +410,11 @@ namespace GatherBuddy.AutoGather
             }
         } = false;
 
+        private KeepRules.Run? _keepRun;
+
+        internal KeepRules.Run? KeepRun
+            => _keepRun;
+
         public unsafe bool Enabled
         {
             get => _enabled;
@@ -420,6 +427,14 @@ namespace GatherBuddy.AutoGather
 
                 if (!value)
                 {
+                    if (_keepRun != null)
+                        RunChat.End();
+                    KeepMarks.EndRun(_keepRun);
+                    _keepRun   = null;
+                    RetainerStage.Gathering.Reset();
+                    GatherBuyStage.Reset();
+                    GatherPause.Reset();
+                    _plugin.AutoGatherListsManager.ForgetHeldAtStart();
                     AutoStatus = "Idle...";
                     TaskManager.Abort();
                     YesAlready.Unlock();
@@ -484,12 +499,25 @@ namespace GatherBuddy.AutoGather
                 }
                 else
                 {
+                // fork: Skip Logged Items is decided when the lists are refreshed, which may be a login or days ago
+                _plugin.AutoGatherListsManager.ForgetHeldAtStart();
+                _plugin.AutoGatherListsManager.SetActiveItems();
                     if (!ValidateActiveItemsPerception())
                     {
                         return;
                     }
 
+                if (!Crafting.CraftingGatherBridge.IsQueueMode)
+                {
+                    RepairPause.BeginRun();
+                    RunChat.Begin(TextRules.KindLabel(TextRules.Gathering, RunLabel.GatherLists()));
+                    _keepRun = KeepMarks.BeginRun(RunLabel.GatherLists(), "gathered",
+                        _plugin.AutoGatherListsManager.ActiveItems.Select(i => (i.Item.ItemId, (int)Math.Min(i.Quantity, int.MaxValue))));
+                    RetainerStage.Gathering.Begin(GatherBuddy.Config.AutoGatherConfig.CheckRetainers ? _plugin.AutoGatherListsManager.RetainerTargets() : new());
+                    GatherBuyStage.Begin(_plugin.AutoGatherListsManager);
+                }
                     WentHome = true; //Prevents going home right after enabling auto-gather
+                SetOut   = false;
                     if (AutoHook.Enabled)
                     {
                         AutoHook.SetPluginState?.Invoke(false);
@@ -507,19 +535,27 @@ namespace GatherBuddy.AutoGather
             }
         }
 
-        public bool GoHome()
+        public bool GoHome(string reason = "unspecified")
         {
             StopNavigation();
 
             if (WentHome)
             {
+                ForkTrace.Info($"go home ({reason}): already went home this run, staying put");
                 return false;
             }
 
             WentHome = true;
 
+            if (HomeNavigationHelper.AtHome())
+            {
+                ForkTrace.Info($"go home ({reason}): already home");
+                return false;
+            }
+
             if (Dalamud.Conditions[ConditionFlag.BoundByDuty])
             {
+                ForkTrace.Info($"go home ({reason}): bound by duty, staying put");
                 return false;
             }
 
@@ -531,13 +567,21 @@ namespace GatherBuddy.AutoGather
                     command = command.Replace("/li ", "");
                 }
 
+                ForkTrace.Info($"go home ({reason}): Lifestream '{command}' from territory {Dalamud.ClientState.TerritoryType}");
                 Lifestream.ExecuteCommand(command);
-                TaskManager.EnqueueImmediate(() => !Lifestream.IsBusy(), 120000, "Wait until Lifestream is done");
+                TaskManager.EnqueueImmediate(() =>
+                {
+                    if (Lifestream.IsBusy())
+                        return false;
+                    ForkTrace.Info($"go home ({reason}): Lifestream finished, now in territory {Dalamud.ClientState.TerritoryType}");
+                    return true;
+                }, 120000, "Wait until Lifestream is done");
                 return true;
             }
             else
             {
                 GatherBuddy.Log.Warning("Lifestream not found or not ready");
+                ForkTrace.Info($"go home ({reason}): Lifestream enabled={Lifestream.Enabled}, busy={Lifestream.Enabled && Lifestream.IsBusy()}");
                 return false;
             }
         }
@@ -590,6 +634,34 @@ namespace GatherBuddy.AutoGather
 
             if (!Enabled)
             {
+                return;
+            }
+
+            if (!Crafting.CraftingGatherBridge.IsQueueMode && RetainerStage.Gathering.Hold(out var retainerStatus))
+            {
+                AutoStatus = retainerStatus;
+                if (RetainerStage.Gathering.Moved)
+                {
+                    WentHome = false;
+                    SetOut   = true;
+                }
+                return;
+            }
+
+            if (!Crafting.CraftingGatherBridge.IsQueueMode && GatherBuyStage.Hold(out var buyStatus))
+            {
+                AutoStatus = buyStatus;
+                if (GatherBuyStage.Moved)
+                {
+                    WentHome = false;
+                    SetOut   = true;
+                }
+                return;
+            }
+
+            if (!Crafting.CraftingGatherBridge.IsQueueMode && GatherPause.Paused)
+            {
+                AutoStatus = $"Paused: {GatherPause.Reason}";
                 return;
             }
 
@@ -740,9 +812,14 @@ namespace GatherBuddy.AutoGather
                         GatherBuddy.CollectableManager?.Start(Collectables.CollectableRunSource.AutoGather);
                     }
                 }
+                else if (_activeItemList.HasItemsToGather)
+                {
+                    AbortAutoGather(PurchaseRules.BagsFull);
+                }
                 else
                 {
-                    AbortAutoGather("Inventory is full");
+                    // fork: the last item took the last slot, so the run is done, not stopped by full bags
+                    EndGathering();
                 }
 
                 return;
@@ -857,7 +934,7 @@ namespace GatherBuddy.AutoGather
                 }
                 catch (NoCollectableActionsException)
                 {
-                    Communicator.PrintError(
+                    Communicator.PrintRun(
                         "Unable to pick a collectability-increasing action to use. Make sure that at least one of the collectable actions is enabled.");
                     AbortAutoGather();
                 }
@@ -963,7 +1040,7 @@ namespace GatherBuddy.AutoGather
                 if (!GatherBuddy.Config.AutoGatherConfig.FishDataCollection)
                 {
                     GatherBuddy.Log.Warning("[AutoGather] Fishing data collection opt-in is disabled. Enable fishing data collection in configuration or remove fish from auto-gather lists.");
-                    Communicator.PrintError(
+                    Communicator.PrintRun(
                         "You have fish on your auto-gather list but you have not opted in to fishing data collection. Auto-gather cannot continue. Please enable fishing data collection in your configuration options or remove fish from your auto-gather lists.");
                     AbortAutoGather();
                     return;
@@ -971,7 +1048,7 @@ namespace GatherBuddy.AutoGather
 
                 if (!AutoHook.Enabled)
                 {
-                    Communicator.PrintError(
+                    Communicator.PrintRun(
                         "[GatherBuddyReborn] You have fish on your auto-gather list but AutoHook is not installed or enabled. Auto-gather cannot continue. Please install and enable AutoHook or remove fish from your auto-gather lists.");
                     AbortAutoGather();
                     return;
@@ -1004,7 +1081,7 @@ namespace GatherBuddy.AutoGather
             {
                 if (!_activeItemList.HasItemsToGather)
                 {
-                    AbortAutoGather();
+                    EndGathering();
                     return;
                 }
 
@@ -1035,7 +1112,7 @@ namespace GatherBuddy.AutoGather
 
                 if (!waitAtAetheryte && GatherBuddy.Config.AutoGatherConfig.GoHomeWhenIdle)
                 {
-                    if (GoHome())
+                    if (GoHome("idle"))
                     {
                         return;
                     }
@@ -1424,6 +1501,9 @@ namespace GatherBuddy.AutoGather
             }
 
             WentHome = false;
+            SetOut   = true;
+            if (CraftingGatherBridge.IsQueueMode)
+                CraftingGatherBridge.NoteSetOut();
 
             var isInSameCityPair = territoryId is 128 or 129 && targetTerritoryId is 128 or 129
                                 || territoryId is 132 or 133 && targetTerritoryId is 132 or 133
@@ -1543,6 +1623,9 @@ namespace GatherBuddy.AutoGather
             Debug.Assert(next.Fish != null);
             Debug.Assert(next.FishingSpot != null);
 
+            if (ActivateFishingSneak())
+                return;
+
             var fish = next;
             var territoryId = Dalamud.ClientState.TerritoryType;
 
@@ -1611,7 +1694,7 @@ namespace GatherBuddy.AutoGather
                         return;
                     }
 
-                    Communicator.PrintError(
+                    Communicator.PrintRun(
                         $"No position data for fishing spot {fish.FishingSpot.Name}. Auto-Fishing cannot continue. Please fish manually at {fish.FishingSpot.Name} at least once so GBR can learn where it is.");
                     AbortAutoGather();
                     return;
@@ -1692,7 +1775,7 @@ namespace GatherBuddy.AutoGather
                     if (!positionData.HasValue)
                     {
                         _processingFishingToast = false;
-                        Communicator.PrintError(
+                        Communicator.PrintRun(
                             $"No alternate position data for fishing spot {fish.FishingSpot.Name}. Auto-Fishing cannot continue.");
                         AbortAutoGather();
                         return;
@@ -1728,7 +1811,7 @@ namespace GatherBuddy.AutoGather
 
                     TaskManager.Enqueue(() =>
                     {
-                        var wentHome = GoHome();
+                        var wentHome = GoHome("persistent amiss");
                         if (wentHome)
                         {
                             GatherBuddy.Log.Information("[AutoGather] Teleported home. Waiting before returning to fishing spot...");
@@ -1825,7 +1908,7 @@ namespace GatherBuddy.AutoGather
 
                     if (!positionData.HasValue)
                     {
-                        Communicator.PrintError(
+                        Communicator.PrintRun(
                             $"No alternate position data for fishing spot {fish.FishingSpot.Name}. Auto-Fishing cannot continue.");
                         AbortAutoGather();
                         return;
@@ -1870,7 +1953,7 @@ namespace GatherBuddy.AutoGather
 
                 if (!positionData.HasValue)
                 {
-                    Communicator.PrintError(
+                    Communicator.PrintRun(
                         $"No alternate position data for fishing spot {fish.FishingSpot.Name}. Auto-Fishing cannot continue.");
                     AbortAutoGather();
                     return;
@@ -2332,6 +2415,8 @@ namespace GatherBuddy.AutoGather
                     return;
                 }
             }
+            else if (ActivateFishingSneak())
+                return;
 
             if (closestTargetableNode != null)
             {
@@ -2563,8 +2648,51 @@ namespace GatherBuddy.AutoGather
             TaskManager.Enqueue(() => GenericHelpers.IsScreenReady());
         }
 
-        private void AbortAutoGather(string? status = null)
+        // upstream stops here without a reason when only items above the gatherer's level are left; the gather window sizes to its status, so that stays short
+        private (string? Reason, string? Status) OutOfReachReason()
         {
+            var items = _activeItemList.OutOfReach;
+            if (items.Count == 0)
+                return (null, null);
+
+            ForkTrace.Info($"gathering: left out for level: {string.Join(", ", items.Select(i => $"{i.Item.Name[GatherBuddy.Language]} (node {i.Node.Level})"))}");
+            var list = items.Select(i => i.Node.GatheringType.ToGroup() == GatheringType.Botanist
+                    ? new GatherLevelRules.OutOfReach(i.Item.Name[GatherBuddy.Language], "Botanist", DiscipleOfLand.BotanistLevel, i.Node.Level)
+                    : new GatherLevelRules.OutOfReach(i.Item.Name[GatherBuddy.Language], "Miner", DiscipleOfLand.MinerLevel, i.Node.Level))
+                .ToList();
+            return (GatherLevelRules.Reason(list), GatherLevelRules.Short(list));
+        }
+
+        private void EndGathering()
+        {
+            var (reason, status) = OutOfReachReason();
+            if (!CraftingGatherBridge.IsQueueMode)
+            {
+                AnnounceGatheringEnd(reason);
+                RepairPause.ListAtEnd();
+            }
+            AbortAutoGather(status, reason);
+        }
+
+        private void AnnounceGatheringEnd(string? outOfReach)
+        {
+            var left = _activeItemList.StillNeeded;
+            if (outOfReach != null)
+                Communicator.PrintRun($"[GatherBuddy] Gathering stopped: {outOfReach} (fork).");
+            else if (left > 0)
+                Communicator.PrintRun($"[GatherBuddy] Gathering stopped: {left} item(s) on your lists have no node GatherBuddy can use right now (fork).");
+            else if (_plugin.AutoGatherListsManager.ActiveItems.Count == 0)
+                Communicator.PrintRun("[GatherBuddy] Run finished: nothing on the enabled lists was left to gather (fork).", tone: Communicator.Tone.Info);
+            else
+                Communicator.PrintRun($"[GatherBuddy] Run finished: all {_plugin.AutoGatherListsManager.ActiveItems.Count} item(s) gathered (fork).",
+                    tone: Communicator.Tone.Good);
+        }
+
+        private void AbortAutoGather(string? status = null, string? detail = null)
+        {
+            // fork: many stops say why in chat just before and pass nothing here
+            if (status == null && detail == null)
+                detail = TextRules.AsReason(Communicator.RecentProblem());
             ResetFishingApproachState();
             _currentRequestedTarget = null;
 
@@ -2603,14 +2731,14 @@ namespace GatherBuddy.AutoGather
 
                         ReduceItems(true, () =>
                         {
-                            AbortAutoGather(status);
+                            AbortAutoGather(status, detail);
                         });
                     }
                     else
                     {
                         ReduceItems(true, () =>
                         {
-                            AbortAutoGather(status);
+                            AbortAutoGather(status, detail);
                         });
                     }
 
@@ -2629,16 +2757,33 @@ namespace GatherBuddy.AutoGather
             }
 
             CloseGatheringAddons();
-            if (GatherBuddy.Config.AutoGatherConfig.GoHomeWhenDone)
-            {
-                EnqueueActionWithDelay(() => { GoHome(); });
-            }
-
+            var stoppedShort = CraftingGatherBridge.IsQueueMode && !CraftingGatherBridge.IsGatheringComplete();
+            var plainLeftover = !CraftingGatherBridge.IsQueueMode && _activeItemList.HasItemsToGather;
+            var bagsFull = FreeInventorySlots == 0;
+            // fork: a crafting run's gathering part always hands over, since the crafting run decides where crafting starts
+            if (!CraftingGatherBridge.IsQueueMode && !SetOut)
+                ForkTrace.Info("gathering run: it never set out, so it stays where it was started: no repair check, no trip home");
+            else if (!plainLeftover && AfterRunRepair.Wanted(CraftingGatherBridge.IsQueueMode))
+                AfterRunRepair.Start("gathering done", GatherBuddy.Config.AutoGatherConfig.GoHomeWhenDone);
+            else if (GatherBuddy.Config.AutoGatherConfig.GoHomeWhenDone)
+                EnqueueActionWithDelay(() => { GoHome(!stoppedShort && !plainLeftover ? "done" : bagsFull ? "bags full" : "gathering stopped short"); });
             TaskManager.Enqueue(() =>
             {
+                if (plainLeftover)
+                    GatherPause.Start(detail ?? status, StillMissing());
+                else if (!stoppedShort || !CraftingGatherBridge.PauseRunForGatheringStop(detail ?? status))
                 Enabled = false;
                 AutoStatus = status ?? AutoStatus;
             });
+        }
+
+        private List<string> StillMissing()
+        {
+            var lists = _plugin.AutoGatherListsManager;
+            return lists.ActiveItems.Select(i => (i.Item, Missing: lists.Missing(i.Item, i.Quantity)))
+                .Where(i => i.Missing > 0)
+                .Select(i => $"{i.Item.Name[GatherBuddy.Language]} x{i.Missing}")
+                .ToList();
         }
 
         private unsafe void CloseGatheringAddons(bool closeGathering = true)
@@ -2720,7 +2865,16 @@ namespace GatherBuddy.AutoGather
             };
             if (level < Actions.Collect.MinLevel)
             {
-                Communicator.PrintError("You've put a collectable on the gathering list, but your level is not high enough to gather it.");
+                var job = gatheringType switch
+                {
+                    GatheringType.Miner    => "Miner",
+                    GatheringType.Botanist => "Botanist",
+                    GatheringType.Fisher   => "Fisher",
+                    _                      => "Miner or Botanist",
+                };
+                var yours = gatheringType == GatheringType.Multiple ? "your higher one is" : "yours is";
+                Communicator.PrintRun($"You've put a collectable on the gathering list, but collectables need {job} level {Actions.Collect.MinLevel} "
+                  + $"and {yours} {level} (fork).");
                 return false;
             }
 
@@ -2733,7 +2887,7 @@ namespace GatherBuddy.AutoGather
 
             if (questId != 0 && !QuestManager.IsQuestComplete(questId))
             {
-                Communicator.PrintError("You've put a collectable on the gathering list, but you haven't unlocked the collectables.");
+                Communicator.PrintRun("You've put a collectable on the gathering list, but you haven't unlocked the collectables.");
                 var sheet = Dalamud.GameData.GetExcelSheet<Lumina.Excel.Sheets.Quest>()!;
                 var row = sheet.GetRow(questId)!;
                 var loc = row.IssuerLocation.Value!;
@@ -2768,7 +2922,7 @@ namespace GatherBuddy.AutoGather
                     .AddUiGlowOff()
                     .AddUiForegroundOff()
                     .AddText(".");
-                Communicator.Print(text.BuiltString);
+                Communicator.PrintRun(text.BuiltString);
                 return false;
             }
 
@@ -2786,21 +2940,21 @@ namespace GatherBuddy.AutoGather
             };
             if (classJobId == 0)
             {
-                Communicator.PrintError($"No job type associated with {job}.");
+                Communicator.PrintRun($"No job type associated with {job}.");
                 return false;
             }
 
             var gearsetModule = RaptureGearsetModule.Instance();
             if (gearsetModule == null)
             {
-                Communicator.PrintError("Could not read saved gear sets.");
+                Communicator.PrintRun("Could not read saved gear sets.");
                 return false;
             }
 
             if (!GearsetStatsReader.TryResolveExistingGearsetIndex(gearsetModule, classJobId, preferredName, out var gearsetIndex,
                     out var gearsetName))
             {
-                Communicator.PrintError($"No saved gear set for {job} found.");
+                Communicator.PrintRun($"No saved gear set for {job} found.");
                 return false;
             }
 
@@ -2937,7 +3091,7 @@ namespace GatherBuddy.AutoGather
                 if (insufficientPerception.Count > 0)
                 {
                     var itemDetails = string.Join(", ", insufficientPerception.ConvertAll(x => $"{x.Name} (needs {x.Required})"));
-                    Communicator.PrintError($"[AutoGather] Cannot enable AutoGather: Insufficient perception (current: {playerPerception}): {itemDetails}");
+                    Communicator.PrintRun($"[AutoGather] Cannot enable AutoGather: Insufficient perception (current: {playerPerception}): {itemDetails}");
                     GatherBuddy.Log.Error($"[AutoGather] AutoGather not enabled: Insufficient perception {playerPerception}");
                     return false;
                 }

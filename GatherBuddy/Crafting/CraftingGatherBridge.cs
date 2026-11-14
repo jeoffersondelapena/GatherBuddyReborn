@@ -4,6 +4,7 @@ using FFXIVClientStructs.FFXIV.Component.GUI;
 using GatherBuddy.AutoGather.Collectables;
 using GatherBuddy.AutoGather.Lists;
 using GatherBuddy.Automation;
+using GatherBuddy.ForkLogic;
 using GatherBuddy.Helpers;
 using GatherBuddy.Plugin;
 using GatherBuddy.Vulcan.Vendors;
@@ -19,11 +20,15 @@ public static class CraftingGatherBridge
     private static global::GatherBuddy.GatherBuddy? _plugin;
     private static uint _recipeIdToCraft = 0;
     private static bool _waitingForGatherComplete = false;
+    private static bool _homeBeforeCrafting;
+    private static DateTime? _homeBeforeCraftingAt;
+    private static DateTime _homeBeforeCraftingUntil;
     private static DateTime _jobSwitchTime = DateTime.MinValue;
     private static bool _waitingForJobSwitch = false;
     private static CraftingQueueProcessor? _queueProcessor = null;
     private static CraftingExecutionPlan? _activeExecutionPlan = null;
     private static bool _isQueueMode = false;
+    private static KeepRules.Run? _keepRun;
     private static readonly List<AutoGatherList> _disabledGatherLists = [];
     private static int? _ephemeralListId = null;
     private static bool _waitingForCollectables = false;
@@ -41,6 +46,20 @@ public static class CraftingGatherBridge
 
     private static bool? _savedCheckRetainers = null;
 
+    private static Dictionary<uint, int>? _afterBuying;
+    private static bool _buyStarted;
+    private static bool _buyingPaused;
+    private static DateTime _buyStartBy;
+    private static readonly List<string> _noVendor = new();
+    private static readonly List<string> _boughtInstead = new();
+    private static readonly List<string> _leftOut = new();
+
+    internal static IReadOnlyList<string> BoughtInstead
+        => _boughtInstead;
+
+    internal static IReadOnlyList<string> LeftOut
+        => _leftOut;
+
     public static bool PreserveListOnDisable { get; set; } = false;
 
     public static bool IsGatherOnlySessionActive
@@ -49,6 +68,22 @@ public static class CraftingGatherBridge
     public static void Initialize(global::GatherBuddy.GatherBuddy plugin)
     {
         _plugin = plugin;
+    }
+
+    // fork: a run's plan and marks belong to the character that started it, so logging out ends it
+    internal static void HookLogout()
+        => Dalamud.ClientState.Logout += OnLogout;
+
+    internal static void UnhookLogout()
+        => Dalamud.ClientState.Logout -= OnLogout;
+
+    private static void OnLogout(int type, int code)
+    {
+        if (!_isQueueMode)
+            return;
+
+        ForkTrace.Info("crafting run stopped by the logout");
+        StopQueue();
     }
 
     private static int RoundUpToBatchSize(int quantity, int batchSize)
@@ -66,6 +101,30 @@ public static class CraftingGatherBridge
 
     public static uint RecipeToCraft => _recipeIdToCraft;
     public static bool WaitingForGatherComplete => _waitingForGatherComplete;
+    public static bool IsQueueMode => _isQueueMode;
+
+    // fork: since 7.5.8.1 the queue's last craft may be followed by one more collectables turn-in, with the run still open
+    public static bool TurningInAfterQueue
+        => _isQueueMode && _queueProcessor is { CurrentState: CraftingQueueProcessor.QueueState.Complete }
+         && (_collectablesStartPending || _waitingForCollectables || _waitingForCollectablesHomeReturn);
+    public static string? RunningListName => _isQueueMode ? _activeExecutionPlan?.ListName : null;
+    internal static KeepRules.Run? KeepRun => _keepRun;
+    internal static AutoGatherListsManager? ListsManager => _plugin?.AutoGatherListsManager;
+
+    // fork: a gathering part that stops short pauses the run there, so Resume gathers the rest instead of crafting short
+    public static bool PauseRunForGatheringStop(string? reason)
+    {
+        if (!_isQueueMode || _queueProcessor is not { CurrentState: CraftingQueueProcessor.QueueState.WaitingForGather } || _gatherList == null)
+            return false;
+
+        var missing = _gatherList.Items
+            .Select(item => (Item: item, Need: (int)(_gatherList.Quantities.TryGetValue(item, out var q) ? q : 0), Have: GetInventoryCount(item.ItemId)))
+            .Where(m => m.Have < m.Need)
+            .Select(m => $"{m.Item.Name[GatherBuddy.Language]} x{m.Need - m.Have}")
+            .ToList();
+        _queueProcessor.PauseGatheringStoppedShort(reason, missing);
+        return true;
+    }
 
     /// <summary> True while a crafting list (queue mode) is running, paused or finishing up. </summary>
     public static bool IsQueueActive
@@ -414,10 +473,18 @@ public static class CraftingGatherBridge
 
     public static void Update()
     {
+        if (_keepRun == null && KeepMarks.NeededCount > 0)
+            KeepMarks.DropNeeded();
+
         if (_isQueueMode && _queueProcessor != null)
         {
             UpdateCollectablesHomeReturnBeforeResume();
             TryStartCollectablesInterruption();
+            if (_homeBeforeCrafting)
+                UpdateHomeBeforeCrafting();
+            UpdateBuying();
+            if (_queueProcessor == null)
+                return;
             _queueProcessor.Update();
 
             if (_queueProcessor.CurrentState == CraftingQueueProcessor.QueueState.Complete
@@ -433,6 +500,9 @@ public static class CraftingGatherBridge
                 _queueProcessor = null;
                 _activeExecutionPlan = null;
                 _isQueueMode = false;
+                KeepMarks.EndRun(_keepRun);
+                _keepRun = null;
+                ClearBuying();
 
                 if (_ephemeralListId.HasValue)
                 {
@@ -476,9 +546,17 @@ public static class CraftingGatherBridge
 
     public static void StartQueueCraftAndGather(CraftingExecutionPlan executionPlan, CraftingListConsumableSettings? listConsumables = null, int? ephemeralListId = null)
     {
+        RunChat.Begin(TextRules.KindLabel(TextRules.Crafting, executionPlan.ListName));
         _isQueueMode = true;
         _ephemeralListId = ephemeralListId;
+        _gatheredInstead.Clear();
+        _boughtInstead.Clear();
+        _leftOut.Clear();
         _activeExecutionPlan = executionPlan;
+        if (!executionPlan.CountHeld)
+            executionPlan.SourceOnTopOf(executionPlan.Materials.Keys.ToDictionary(id => id, GetInventoryCount));
+        KeepMarks.EndRun(_keepRun);
+        _keepRun = KeepMarks.BeginRun(executionPlan.ListName, "crafted", CraftingTargets(executionPlan));
         ResetCollectablesInterruptionState();
         _finalCollectablesRunDone = false;
         _lastCollectablesHardFailLog = DateTime.MinValue;
@@ -486,15 +564,339 @@ public static class CraftingGatherBridge
         _queueProcessor.QueueCompleted += OnQueueCompleted;
         _waitingForGatherComplete = true;
         GatherBuddy.Log.Information($"[CraftingGatherBridge] Starting queue automation with {executionPlan.QueueView.Count} recipes, retainerRestock={executionPlan.RetainerRestock}");
-        _queueProcessor.StartQueue(executionPlan, listConsumables, GatherBuddy.RaphaelSolveCoordinator);
-        var hasRetainerWork = executionPlan.RetainerRestock && AllaganTools.Enabled
-            && (executionPlan.Materials.Count > 0 || executionPlan.RetainerConsumedCraftables.Count > 0);
+        ForkTrace.Info(DescribePlan(executionPlan));
+        _queueProcessor.Prepare(executionPlan, listConsumables, GatherBuddy.RaphaelSolveCoordinator);
+        GatherBuddy.CraftingStatusWindow?.SetQueueProcessor(_queueProcessor);
+        if (!HoldForOutOfReach(executionPlan))
+            Launch(executionPlan);
+    }
+
+    // crafts the character cannot make are shown before the run sources anything; the player resumes after fixing a cause, or leaves them out
+    private static bool HoldForOutOfReach(CraftingExecutionPlan plan)
+    {
+        var lines = GateRules.Distinct(plan.ResolvedPlan.OutOfReach.Select(o => $"{o.Name} ({o.Why})"));
+        if (lines.Count == 0 || _queueProcessor == null)
+            return false;
+
+        _queueProcessor.PauseForCrafts(lines, TextRules.CannotMake(lines.Count), TextRules.CannotMakeReason(lines.Count),
+            () =>
+            {
+                _leftOut.AddRange(lines);
+                ForkTrace.Info($"crafting run: the player leaves out {string.Join("; ", lines)}");
+                Launch(plan);
+            },
+            () =>
+            {
+                plan.Replan();
+                ForkTrace.Info("crafting run: checked again after a pause; " + DescribePlan(plan));
+                if (!HoldForOutOfReach(plan))
+                    Launch(plan);
+            });
+        return true;
+    }
+
+    private static void Launch(CraftingExecutionPlan plan)
+    {
+        var resolved = plan.ResolvedPlan;
+        var bought   = resolved.BoughtInstead.Select(b => GateRules.Bought(ForkTrace.ItemName(b.ItemId), b.Amount, b.Why)).ToList();
+        _boughtInstead.AddRange(bought.Where(b => !_boughtInstead.Contains(b)));
+        if (bought.Count > 0)
+            ForkChat.List("Bought instead of crafted:", bought, 12, tone: Communicator.Tone.Info);
+        var deferred = GateRules.Distinct(resolved.Deferred.Select(d => $"{d.Name} ({d.Why})"));
+        if (deferred.Count > 0)
+            ForkChat.List("Tried again at the end of the run, in case the class levels into them:", deferred, 12, tone: Communicator.Tone.Info);
+
+        _queueProcessor!.Begin();
+        var hasRetainerWork = plan.RetainerRestock && AllaganTools.Enabled
+            && (plan.Materials.Count > 0 || plan.RetainerConsumedCraftables.Count > 0);
         if (!hasRetainerWork)
+            BeginGathering(plan.Materials);
+    }
+    
+    // the list's own recipes, even ones the run skips because enough is already held, less any left out for being in the crafting log
+    private static IEnumerable<(uint ItemId, int Target)> CraftingTargets(CraftingExecutionPlan plan)
+    {
+        var list  = GatherBuddy.CraftingListManager.GetListByID(plan.ListId);
+        var items = list?.Recipes.Where(i => !i.Options.Skipping && !(list.SkipCraftedRecipes && QuestManager.IsRecipeComplete(i.RecipeId))).ToList()
+         ?? plan.OriginalRecipesView.ToList();
+        foreach (var item in items)
+            if (RecipeManager.GetRecipe(item.RecipeId) is { } recipe)
+                yield return (recipe.ItemResult.RowId, item.Quantity * (int)recipe.AmountResult);
+    }
+
+    private static string DescribePlan(CraftingExecutionPlan plan)
+    {
+        static string Line(CraftingListItem item)
         {
-            CreateGatherListForMissingIngredients(executionPlan.Materials);
+            var recipe = RecipeManager.GetRecipe(item.RecipeId);
+            var name   = recipe?.ItemResult.Value.Name.ExtractText() ?? $"recipe {item.RecipeId}";
+            var job    = recipe == null ? "?" : Dalamud.GameData.GetExcelSheet<ClassJob>()?.GetRowOrDefault(8u + recipe.Value.CraftType.RowId)?.Abbreviation.ExtractText() ?? "?";
+            return $"{name} x{item.Quantity} {job}{(item.IsOriginalRecipe ? "" : " (precraft)")}{(item.Options.Skipping ? " (skipped)" : "")}";
         }
 
-        GatherBuddy.CraftingStatusWindow?.SetQueueProcessor(_queueProcessor);
+        static string Items(IReadOnlyDictionary<uint, int> items)
+            => items.Count == 0 ? "none" : string.Join(", ", items.Select(kv => $"{ForkTrace.Named(kv.Key)} x{kv.Value}"));
+
+        return $"plan for '{plan.ListName}': queue [{string.Join("; ", plan.QueueView.Select(Line))}]"
+          + $" | to source {Items(plan.MaterialsView)} | precrafts {Items(plan.PrecraftsView)}"
+          + $" | from retainers {Items(plan.RetainerConsumedCraftablesView)}"
+          + $" | skipIfEnough={plan.SkipIfEnough} skipFinalIfEnough={plan.SkipFinalIfEnough} retainerRestock={plan.RetainerRestock}"
+          + $" countHeld={plan.CountHeld} master={CraftingListDefinition.Master}";
+    }
+
+    public static bool IsBuying
+        => _afterBuying != null;
+
+    internal static bool BuyingHeld
+        => _afterBuying != null && _buyingPaused;
+
+    // fork: a crafting run first buys what it can neither gather nor fish but a gil vendor sells, then gathers the rest
+    public static void BeginGathering(Dictionary<uint, int> materials)
+    {
+        if (!_isQueueMode)
+        {
+            CreateGatherListForMissingIngredients(materials);
+            return;
+        }
+
+        _afterBuying  = materials;
+        _buyingPaused = false;
+        _withoutThem  = false;
+        StartBuying();
+    }
+
+    // fork: a material the run has no way to get stops it before it sets out, unless the player goes on without it
+    private static bool _beyondReach;
+    private static bool _withoutThem;
+
+    private static bool Gatherable(uint id)
+        => GatherBuddy.GameData.Gatherables.ContainsKey(id) || GatherBuddy.GameData.Fishes.ContainsKey(id)
+         || AutoGather.Helpers.Diadem.ApprovedToRawItemIds.ContainsKey(id);
+
+    private static bool Buying
+        => GatherBuddy.Config.VulcanBuyBeforeGathering && GatherBuddy.VendorBuyListManager != null;
+
+    private static List<string> BeyondReach()
+        => PurchaseRules.BeyondReach(_afterBuying!, Gatherable, MaterialSourceClassifier.IsSoldForGil,
+                VendorBuyListManager.HeldCount, Buying)
+            .Select(b => $"{ForkTrace.ItemName(b.ItemId)} x{b.Missing} ({b.Why})").ToList();
+
+    private static void StartBuying()
+    {
+        _buyStarted = false;
+        _buyStartBy = DateTime.Now.AddMinutes(1);
+        _noVendor.Clear();
+        TryStartBuying();
+    }
+
+    private static bool InsteadOfWaiting
+        => _activeExecutionPlan?.BuyInsteadOfWaiting != false;
+
+    private static bool InsteadOfGathering
+        => InsteadOfWaiting && _activeExecutionPlan?.BuyInsteadOfGathering == true;
+
+    private static readonly List<string> _gatheredInstead = new();
+
+    internal static IReadOnlyList<string> GatheredInstead
+        => _gatheredInstead;
+
+    private static List<(uint ItemId, uint Target, int Missing)> ToBuy(bool insteadOfGathering)
+        => PurchaseRules.BeforeGathering(_afterBuying!,
+            PurchaseRules.Gathered(InsteadOfWaiting, insteadOfGathering, id => PurchaseRules.GatheredWithoutWaiting(
+                    GatherBuddy.GameData.Gatherables.TryGetValue(id, out var node) ? node.InternalLocationId : null,
+                    GatherBuddy.GameData.Fishes.TryGetValue(id, out var fish) ? fish.InternalLocationId : null,
+                    AutoGather.Helpers.Diadem.ApprovedToRawItemIds.ContainsKey(id)),
+                Gatherable),
+            MaterialSourceClassifier.IsSoldForGil, VendorBuyListManager.HeldCount);
+
+    private static List<string> Named(IEnumerable<(uint ItemId, uint Target, int Missing)> targets)
+        => targets.Select(t => $"{ForkTrace.ItemName(t.ItemId)} x{t.Missing}").ToList();
+
+    private static void TryStartBuying()
+    {
+        if (!_withoutThem && BeyondReach() is { Count: > 0 } beyond)
+        {
+            _beyondReach  = true;
+            _buyingPaused = true;
+            _buyStarted   = false;
+            _noVendor.Clear();
+            _queueProcessor?.PauseStoppedShort(TextRules.BuyList, PurchaseRules.NoWayToGet(beyond.Count), beyond,
+                TextRules.CannotGet(beyond.Count), TextRules.CannotGetReason(beyond.Count));
+            return;
+        }
+
+        if (!Buying)
+        {
+            FinishBuying();
+            return;
+        }
+
+        var targets = ToBuy(InsteadOfGathering);
+        if (targets.Count == 0)
+        {
+            FinishBuying();
+            return;
+        }
+
+        if (!VendorAutomationRequirements.IsAvailable)
+        {
+            StopBuyingShort(VendorAutomationRequirements.UnavailableStatusText, Named(targets));
+            return;
+        }
+
+
+        var requests = targets.Select(t => new VendorBuyListManager.VendorTargetRequest(t.ItemId, t.Target)).ToList();
+        var result   = GatherBuddy.VendorBuyListManager!.StartForRun(_activeExecutionPlan?.ListName ?? "crafting run", requests, out var noVendor);
+        if (result is VendorBuyListManager.StartResult.Started or VendorBuyListManager.StartResult.WaitingForPreviousInteraction)
+        {
+            _buyStarted = true;
+            _noVendor.AddRange(noVendor.Select(id => $"{ForkTrace.ItemName(id)} ({VendorBuyListManager.WhyNoVendor(id)})"));
+            var buying = Named(targets.Where(t => !noVendor.Contains(t.ItemId)));
+            ForkTrace.Info($"buy before gathering: {string.Join(", ", buying)}{(noVendor.Count == 0 ? "" : $"; no vendor for {string.Join(", ", noVendor.Select(ForkTrace.Named))}")}");
+            ForkChat.List(PurchaseRules.BuyingHeader(InsteadOfGathering), buying, tone: Communicator.Tone.Info);
+            return;
+        }
+
+        if (result is VendorBuyListManager.StartResult.NoPendingEntries)
+        {
+            FinishBuying();
+            return;
+        }
+
+        var waiting = result is VendorBuyListManager.StartResult.AlreadyRunning or VendorBuyListManager.StartResult.VendorDataLoading
+            or VendorBuyListManager.StartResult.LocationDataLoading;
+        if (waiting && DateTime.Now < _buyStartBy)
+            return;
+
+        if (result is VendorBuyListManager.StartResult.Empty && PurchaseRules.GatherInstead(InsteadOfGathering, ToBuy(false).Count))
+        {
+            ForkTrace.Info($"buy before gathering: no vendor GatherBuddy can buy from sells {string.Join(", ", Named(targets))}; gathering them instead");
+            Communicator.PrintRun(PurchaseRules.GatheringInstead(targets.Count), tone: Communicator.Tone.Info);
+            _gatheredInstead.AddRange(targets.Select(t => $"{ForkTrace.ItemName(t.ItemId)} ({VendorBuyListManager.WhyNoVendor(t.ItemId)})"));
+            FinishBuying();
+            return;
+        }
+
+        StopBuyingShort(result switch
+        {
+            VendorBuyListManager.StartResult.Empty          => "nothing that is missing has a vendor GatherBuddy can buy from",
+            VendorBuyListManager.StartResult.AlreadyRunning => "another vendor run was still going after a minute",
+            _                                               => "the vendor data did not load within a minute",
+        }, result is VendorBuyListManager.StartResult.Empty
+            ? targets.Select(t => $"{ForkTrace.ItemName(t.ItemId)} x{t.Missing} ({VendorBuyListManager.WhyNoVendor(t.ItemId)})").ToList()
+            : Named(targets));
+    }
+
+    private static void UpdateBuying()
+    {
+        if (_afterBuying == null || _buyingPaused || _queueProcessor is not { Paused: false } || GatherBuddy.VendorBuyListManager is not { } manager)
+            return;
+
+        if (!_buyStarted)
+        {
+            TryStartBuying();
+            return;
+        }
+
+        if (manager.RunPurchase == VendorBuyListManager.RunPurchaseOutcome.Running || manager.IsBusy)
+            return;
+
+        var (outcome, detail, notBought) = manager.TakeRunPurchase();
+        _queueProcessor?.NoteSetOut(manager.SetOut);
+        notBought.AddRange(_noVendor);
+        ForkTrace.Info($"buy before gathering: {outcome}{(detail.Length > 0 ? $" ({detail})" : "")}; not bought: {(notBought.Count == 0 ? "none" : string.Join(", ", notBought))}");
+        switch (outcome)
+        {
+            case VendorBuyListManager.RunPurchaseOutcome.Stopped:
+                Communicator.PrintRun(PurchaseRules.StoppedWhileBuying);
+                StopQueue();
+                return;
+            case VendorBuyListManager.RunPurchaseOutcome.Finished when notBought.Count == 0:
+                Communicator.PrintRun(PurchaseRules.AllBought, tone: Communicator.Tone.Info);
+                FinishBuying();
+                return;
+            case VendorBuyListManager.RunPurchaseOutcome.Finished when PurchaseRules.GatherInstead(InsteadOfGathering, ToBuy(false).Count):
+                Communicator.PrintRun(PurchaseRules.GatheringInstead(notBought.Count), tone: Communicator.Tone.Info);
+                ForkChat.List("Gathering instead:", notBought, 12, tone: Communicator.Tone.Info);
+                _gatheredInstead.AddRange(notBought);
+                FinishBuying();
+                return;
+            case VendorBuyListManager.RunPurchaseOutcome.Finished:
+                StopBuyingShort(PurchaseRules.NotBought(notBought.Count), notBought);
+                return;
+            case VendorBuyListManager.RunPurchaseOutcome.BagsFull:
+                StopBuyingShort(PurchaseRules.BagsFull, Named(ToBuy(InsteadOfGathering)));
+                return;
+            default:
+                StopBuyingShort(detail.Length > 0 ? detail : "the vendor run ended early", Named(ToBuy(InsteadOfGathering)));
+                return;
+        }
+    }
+
+    // fork: like the gathering part, a purchase that falls short pauses the run instead of crafting short
+    private static void StopBuyingShort(string why, IReadOnlyList<string> missing)
+    {
+        _buyingPaused = true;
+        _buyStarted   = false;
+        _noVendor.Clear();
+        _queueProcessor?.PauseStoppedShort(TextRules.BuyList, why, missing);
+    }
+
+    private static void FinishBuying()
+    {
+        var materials = _afterBuying;
+        ClearBuying();
+        if (materials != null)
+            CreateGatherListForMissingIngredients(materials);
+    }
+
+    private static void ClearBuying()
+    {
+        _afterBuying  = null;
+        _buyStarted   = false;
+        _buyingPaused = false;
+        _beyondReach  = false;
+        _noVendor.Clear();
+    }
+
+    internal static void PauseBuying()
+    {
+        if (_afterBuying == null || _buyingPaused)
+            return;
+
+        _buyingPaused = true;
+        GatherBuddy.VendorBuyListManager?.CancelRunPurchase();
+    }
+
+    internal static bool ResumeBuying()
+    {
+        if (!BuyingHeld)
+            return false;
+
+        _buyingPaused = false;
+        _beyondReach  = false;
+        StartBuying();
+        return true;
+    }
+
+    internal static bool SkipBuying()
+    {
+        if (!BuyingHeld)
+            return false;
+
+        if (_beyondReach)
+        {
+            ForkTrace.Info("buy before gathering: the player goes on without what the run cannot get; the rest is still bought");
+            _beyondReach  = false;
+            _withoutThem  = true;
+            _buyingPaused = false;
+            StartBuying();
+            return true;
+        }
+
+        ForkTrace.Info("buy before gathering: skipped by the player, gathering next");
+        FinishBuying();
+        return true;
     }
 
     public static void CreateGatherListForMissingIngredients(Dictionary<uint, int> missing)
@@ -519,6 +921,7 @@ public static class CraftingGatherBridge
                     {
                         existingList.Enabled = false;
                         _disabledGatherLists.Add(existingList);
+                        _plugin.AutoGatherListsManager.PausedByRun.Add(existingList);
                         GatherBuddy.Log.Debug($"[CraftingGatherBridge] Disabled gather list '{existingList.Name}' before starting craft gather");
                     }
                     _plugin.AutoGatherListsManager.Save();
@@ -527,7 +930,7 @@ public static class CraftingGatherBridge
 
             _gatherList = new AutoGatherList()
             {
-                Name = "Crafting Materials (Auto-Generated)",
+                Name = AutoGatherListsManager.TemporaryListName,
                 Enabled = true,
                 UsesRetainerInventory = false
             };
@@ -554,6 +957,8 @@ public static class CraftingGatherBridge
                 }
             }
 
+            ForkTrace.Info($"gather bridge list: {(_gatherList.Items.Count == 0 ? "empty" : string.Join(", ", _gatherList.Items.Select(i => $"{i.Name[GatherBuddy.Language]} x{_gatherList.Quantities[i]}")))}"
+              + $"; paused lists: {(_disabledGatherLists.Count == 0 ? "none" : string.Join(", ", _disabledGatherLists.Select(l => l.Name)))}");
             if (_gatherList.Items.Count > 0 && _plugin != null)
             {
                 _plugin.AutoGatherListsManager.AddList(_gatherList);
@@ -562,7 +967,7 @@ public static class CraftingGatherBridge
                 if (IsGatheringComplete())
                 {
                     GatherBuddy.Log.Debug($"[CraftingGatherBridge] Gather list created but all items already in inventory, proceeding directly to crafting");
-                    OnGatherComplete();
+                    CraftAfterGoingHome();
                 }
                 else
                 {
@@ -574,13 +979,74 @@ public static class CraftingGatherBridge
             else
             {
                 GatherBuddy.Log.Debug($"[CraftingGatherBridge] No gatherable items needed, proceeding directly to crafting");
-                OnGatherComplete();
+                CraftAfterGoingHome();
             }
         }
         catch (Exception ex)
         {
             GatherBuddy.Log.Error($"Failed to create gather list: {ex.Message}");
         }
+    }
+
+    // fork: the gathering part's end is what takes a run home before crafting; with nothing to gather, crafting would start wherever the
+    // retainer or buy part left the character
+    internal static void NoteSetOut()
+        => _queueProcessor?.NoteSetOut(true);
+
+    private static void CraftAfterGoingHome()
+    {
+        if (_queueProcessor?.SetOut != true || !GatherBuddy.Config.AutoGatherConfig.GoHomeWhenDone || PauseHome.AtHome())
+        {
+            OnGatherComplete();
+            return;
+        }
+
+        ForkTrace.Info("crafting run: nothing to gather, so it goes home before crafting");
+        _waitingForGatherComplete = false;
+        _homeBeforeCrafting       = true;
+        _homeBeforeCraftingAt     = null;
+        _homeBeforeCraftingUntil  = DateTime.Now.AddMinutes(3);
+    }
+
+    private static void UpdateHomeBeforeCrafting()
+    {
+        if (DateTime.Now > _homeBeforeCraftingUntil)
+        {
+            ForkTrace.Info("go home (before crafting): not home within three minutes, crafting here");
+            CraftAfterHomeTrip();
+            return;
+        }
+
+        if (_homeBeforeCraftingAt == null)
+        {
+            if (PauseHome.Blocker() != null)
+                return;
+
+            if (!HomeNavigationHelper.TryStartReturnHome(out var error, "before crafting"))
+            {
+                if (error == null)
+                    return;
+
+                ForkTrace.Info($"go home (before crafting): {error}");
+                CraftAfterHomeTrip();
+                return;
+            }
+
+            _homeBeforeCraftingAt = DateTime.Now.AddSeconds(2);
+            return;
+        }
+
+        if (DateTime.Now < _homeBeforeCraftingAt || !HomeNavigationHelper.IsReturnComplete())
+            return;
+
+        ForkTrace.Info($"go home (before crafting): Lifestream finished, now in territory {Dalamud.ClientState.TerritoryType}");
+        CraftAfterHomeTrip();
+    }
+
+    private static void CraftAfterHomeTrip()
+    {
+        _homeBeforeCrafting = false;
+        OnGatherComplete();
     }
 
     public static void OnGatherComplete()
@@ -660,6 +1126,9 @@ public static class CraftingGatherBridge
 
     public static bool IsGatheringComplete()
     {
+        // fork: the buy step runs before any gathering list exists, so without this the run read "no list" as "gathered" and crafted mid-trip
+        if (IsBuying)
+            return false;
         if (_gatherList == null)
         {
             return _waitingForGatherComplete;
@@ -724,6 +1193,7 @@ public static class CraftingGatherBridge
         foreach (var list in _disabledGatherLists)
         {
             list.Enabled = true;
+            _plugin.AutoGatherListsManager.PausedByRun.Remove(list);
             GatherBuddy.Log.Debug($"[CraftingGatherBridge] Re-enabled gather list '{list.Name}'");
         }
         _plugin.AutoGatherListsManager.SetActiveItems();
@@ -734,6 +1204,8 @@ public static class CraftingGatherBridge
     private static void OnQueueCompleted()
     {
         GatherBuddy.Log.Information("[CraftingGatherBridge] Queue completed, will clean up after tasks finish");
+        if (_activeExecutionPlan != null && GatherBuddy.CraftingListManager.GetListByID(_activeExecutionPlan.ListId) is { } list && list.EndTries())
+            GatherBuddy.CraftingListManager.SaveList(list);
     }
 
     private static void TryStartCollectablesInterruption()
@@ -802,7 +1274,7 @@ public static class CraftingGatherBridge
                 _finalCollectablesRunDone = true;
             }
 
-            _queueProcessor.Pause();
+            _queueProcessor.Pause(forPlayer: false);
             _collectablesStartPending = true;
             _lastCollectablesWaitLog = DateTime.MinValue;
             _lastCollectablesExitAttempt = DateTime.MinValue;
@@ -1061,12 +1533,19 @@ public static class CraftingGatherBridge
             _lastCollectablesHardFailLog = DateTime.MinValue;
             _ephemeralListId = null;
             GatherBuddy.AutoGather.Enabled = false;
+            if (_afterBuying != null)
+                GatherBuddy.VendorBuyListManager?.CancelRunPurchase();
+            ClearBuying();
+            _homeBeforeCrafting = false;
             CraftingGameInterop.CancelCurrentCraft();
             DeleteTemporaryGatherList();
             _queueProcessor.Reset();
             _queueProcessor = null;
             _activeExecutionPlan = null;
             _isQueueMode = false;
+            KeepMarks.EndRun(_keepRun);
+            _keepRun = null;
+            RunChat.End();
             RestoreDisabledGatherLists();
             GatherBuddy.CraftingStatusWindow?.SetQueueProcessor(null);
         }

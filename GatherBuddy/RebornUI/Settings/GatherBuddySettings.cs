@@ -25,7 +25,7 @@ internal sealed partial class GatherBuddySettings
         AutoGatherPage = BuildAutoGatherPage();
         GatheringPage = BuildGatheringPage();
         InterfacePage = BuildInterfacePage();
-        Pages = [AutoGatherPage, GatheringPage, InterfacePage];
+        Pages = [AutoGatherPage, GatheringPage, InterfacePage, BuildForkPage()];
     }
 
     public M3SettingsPage AutoGatherPage { get; }

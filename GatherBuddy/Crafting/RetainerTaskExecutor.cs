@@ -74,7 +74,10 @@ internal unsafe class RetainerTaskExecutor
     private bool _withdrawalPlanBuilt;
 
     public bool IsComplete => _phase == Phase.Complete;
-    public bool IsAborted => _phase == Phase.Aborted;
+    public bool IsAborted  => _phase == Phase.Aborted || FullBags;
+
+    // fork: the game refuses a retrieve into full bags while the plan counts it as taken, so the withdrawal stops and says so
+    public bool FullBags { get; private set; }
 
     public RetainerTaskExecutor(
         Dictionary<uint, int> materials,
@@ -86,30 +89,39 @@ internal unsafe class RetainerTaskExecutor
         _precraftItemIds = precraftItemIds ?? [];
     }
 
-    private bool BuildWithdrawalPlan()
+    // fork: from Allagan Tools' record alone, before any bell; null when it knows no retainers
+    internal static bool? WouldTakeAnything(Dictionary<uint, int> materials, Dictionary<uint, IngredientQualityDemand> qualityTargets,
+        HashSet<uint> precraftItemIds)
+        => WouldTake(materials, qualityTargets, precraftItemIds) is { } take ? take.Count > 0 : null;
+
+    internal static Dictionary<uint, int>? WouldTake(Dictionary<uint, int> materials, Dictionary<uint, IngredientQualityDemand> qualityTargets,
+        HashSet<uint> precraftItemIds)
     {
-        _retainersToVisit.Clear();
-        var perRetainerPlan = new Dictionary<ulong, Dictionary<uint, (int NeedHQ, int NeedNQ)>>();
         var retainerIds = RetainerItemQuery.GetOwnedRetainerIds();
         if (retainerIds.Count == 0)
         {
-            retainerIds = GetRetainerIdsFromManager();
+            return null;
         }
 
-        if (retainerIds.Count == 0)
-        {
-            GatherBuddy.Log.Debug("[RetainerTaskExecutor] No retainer ids available to build withdrawal plan yet");
-            return false;
+        var take = new Dictionary<uint, int>();
+        foreach (var items in PlanPerRetainer(materials, qualityTargets, precraftItemIds, retainerIds).Values)
+            foreach (var (itemId, need) in items)
+                take[itemId] = take.GetValueOrDefault(itemId) + need.NeedHQ + need.NeedNQ;
+        return take;
         }
 
-        foreach (var (itemId, totalNeeded) in _materials)
+    private static Dictionary<ulong, Dictionary<uint, (int NeedHQ, int NeedNQ)>> PlanPerRetainer(Dictionary<uint, int> materials,
+        Dictionary<uint, IngredientQualityDemand> qualityTargets, HashSet<uint> precraftItemIds, HashSet<ulong> retainerIds)
         {
-            var demand = _qualityTargets.TryGetValue(itemId, out var qualityDemand)
+        var perRetainerPlan = new Dictionary<ulong, Dictionary<uint, (int NeedHQ, int NeedNQ)>>();
+        foreach (var (itemId, totalNeeded) in materials)
+        {
+            var demand = qualityTargets.TryGetValue(itemId, out var qualityDemand)
                 ? qualityDemand
                 : IngredientQualityDemand.FromPreferHQ(totalNeeded);
 
             IngredientQualityDemand remainingDemand;
-            if (_precraftItemIds.Contains(itemId))
+            if (precraftItemIds.Contains(itemId))
             {
                 GatherBuddy.Log.Debug($"[RetainerTaskExecutor] Precraft item {itemId}: pulling exact retainer amount {demand.Total} (inventory already accounted for in plan)");
                 remainingDemand = demand;
@@ -172,6 +184,24 @@ internal unsafe class RetainerTaskExecutor
                 }
             }
         }
+
+        return perRetainerPlan;
+    }
+
+    private bool BuildWithdrawalPlan()
+    {
+        _retainersToVisit.Clear();
+        var retainerIds = RetainerItemQuery.GetOwnedRetainerIds();
+        if (retainerIds.Count == 0)
+            retainerIds = GetRetainerIdsFromManager();
+
+        if (retainerIds.Count == 0)
+        {
+            GatherBuddy.Log.Debug("[RetainerTaskExecutor] No retainer ids available to build withdrawal plan yet");
+            return false;
+        }
+
+        var perRetainerPlan = PlanPerRetainer(_materials, _qualityTargets, _precraftItemIds, retainerIds);
 
         _perRetainerPlan = perRetainerPlan;
         if (_perRetainerPlan.Count == 0)
@@ -359,7 +389,7 @@ internal unsafe class RetainerTaskExecutor
 
     private CraftingTasks.TaskResult TickSelectRetainer()
     {
-        if (_retainerVisitIndex >= _retainersToVisit.Count)
+        if (FullBags || _retainerVisitIndex >= _retainersToVisit.Count)
         {
             _phase = Phase.CloseRetainerList;
             return CraftingTasks.TaskResult.Retry;
@@ -574,6 +604,16 @@ internal unsafe class RetainerTaskExecutor
 
         var target = _currentRetainerItems[_currentItemIndex];
         var wantQty = _lookingForHQ ? target.RemainingHQ : target.RemainingNQ;
+
+        var inventory = InventoryManager.Instance();
+        if (inventory != null && inventory->GetEmptySlotsInBag() == 0)
+        {
+            GatherBuddy.Log.Warning($"[RetainerTaskExecutor] Bags are full before retrieving item {target.ItemId}; closing the retainer windows");
+            FullBags = true;
+            ClearFoundSlot();
+            _phase = Phase.CloseRetainerInventory;
+            return CraftingTasks.TaskResult.Retry;
+        }
 
         if (_foundSlotRequiresQuantityInput)
         {

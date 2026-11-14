@@ -105,6 +105,44 @@ public class CraftingStatusWindow : M3PanelWindow
         return _queueProcessor != null && IsOpen;
     }
 
+    // fork: one extra way out of a pause, named after what the run was doing; its own row keeps the window at upstream's width
+    private void DrawForkPauseChoice()
+    {
+        if (_queueProcessor == null)
+        {
+            return;
+        }
+
+        if (_queueProcessor.PausedInRetainers
+         && M3Widgets.Button("##craft_skip_retainers", ForkLogic.TextRules.SkipRetainers, M3ButtonStyle.Tonal,
+                tooltip: "Go on without your retainers: the run buys or gathers those items instead; what cannot be made is listed when the run ends."))
+        {
+            _queueProcessor.SkipRetainers();
+        }
+
+        if (_queueProcessor.PausedInBuying
+         && M3Widgets.Button("##craft_skip_buying", ForkLogic.TextRules.SkipBuying, M3ButtonStyle.Tonal,
+                tooltip: "Skip the rest of the buying and go on to gathering and crafting; what cannot be made is listed when the run ends."))
+        {
+            _queueProcessor.SkipBuying();
+        }
+
+        if (_queueProcessor.PausedInGathering
+         && M3Widgets.Button("##craft_skip_gathering", ForkLogic.TextRules.SkipGathering, M3ButtonStyle.Tonal,
+                tooltip: "Skip the rest of the gathering and go on to crafting with what is here; what cannot be made is listed when the run ends."))
+        {
+            _queueProcessor.CraftWithWhatIsGathered();
+        }
+
+        if (_queueProcessor.PausedForCrafts
+         && M3Widgets.Button("##craft_leave_out", ForkLogic.TextRules.LeaveOut, M3ButtonStyle.Tonal,
+                tooltip: "Go on without the crafts listed in chat, and whatever needs them; they are listed again when the run ends. "
+                  + "Resume checks them again instead, after you have fixed the cause."))
+        {
+            _queueProcessor.LeaveOut();
+        }
+    }
+
     protected override void DrawContents()
     {
         if (_queueProcessor == null)
@@ -121,6 +159,10 @@ public class CraftingStatusWindow : M3PanelWindow
 
         var scale = M3.Scale;
         var (stateLabel, stateTone, stateIcon) = DescribeState(currentState, paused);
+        if (CraftingGatherBridge.IsBuying)
+        {
+            stateLabel = "Buying From Vendors (fork)";
+        }
 
         if (complete)
         {
@@ -266,6 +308,13 @@ public class CraftingStatusWindow : M3PanelWindow
                 {
                     CraftingGatherBridge.StopQueue();
                 }
+
+                if (paused)
+                {
+                    DrawForkPauseChoice();
+                }
+
+                KeepMarkButton.DrawGreen();
 
                 M3Widgets.Divider(6f);
 

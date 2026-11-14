@@ -2,8 +2,16 @@ using FFXIVClientStructs.FFXIV.Client.Game;
 using Lumina.Excel.Sheets;
 using System;
 using System.Collections.Generic;
+using GatherBuddy.ForkLogic;
+using GatherBuddy.Helpers;
+using GatherBuddy.Plugin;
 
 namespace GatherBuddy.Crafting;
+
+// fork: a craft the character cannot start is bought, waited for or left out before the run sources anything
+public readonly record struct PlanSourced(uint ItemId, int Amount, string? Why);
+
+public readonly record struct PlanGated(uint RecipeId, string Name, string Why, bool Final);
 
 public sealed class CraftingListPlan
 {
@@ -13,17 +21,38 @@ public sealed class CraftingListPlan
     public Dictionary<uint, int> Precrafts { get; } = [];
     public Dictionary<uint, IngredientQualityDemand> IngredientDemands { get; } = [];
     public Dictionary<uint, int> RetainerConsumedCraftables { get; } = [];
+    public List<PlanSourced> BoughtInstead { get; } = new();
+    public List<PlanGated> OutOfReach { get; } = new();
+    public List<PlanGated> Deferred { get; } = new();
+    internal List<PlanGated> Blocked { get; } = new();
 }
 
 public readonly record struct CraftingListPlannerOptions(
     bool UseRetainerCraftableAvailability = false,
     bool ConsumeIntermediateAvailability = true,
-    bool ConsumeFinalAvailability = true);
+    bool ConsumeFinalAvailability = true,
+    IReadOnlyCollection<uint>? LeaveOut = null);
 
 public static class CraftingListPlanner
 {
+    // a final whose precraft turns out blocked is planned again without it, so none of its other materials are sourced
     public static CraftingListPlan Build(CraftingListDefinition list, CraftingListPlannerOptions options = default)
-        => new Planner(list, options).Build();
+    {
+        var leaveOut = new HashSet<uint>(options.LeaveOut ?? []);
+        var blocked  = new List<PlanGated>();
+        for (var pass = 0; ; pass++)
+        {
+            var plan = new Planner(list, options with { LeaveOut = leaveOut }).Build();
+            if (plan.Blocked.Count == 0 || pass == 3)
+            {
+                plan.OutOfReach.AddRange(blocked);
+                return plan;
+            }
+
+            blocked.AddRange(plan.Blocked);
+            leaveOut.UnionWith(plan.Blocked.Select(b => b.RecipeId));
+        }
+    }
 
     private sealed class Planner
     {
@@ -33,7 +62,11 @@ public static class CraftingListPlanner
         private readonly bool _useRetainers;
         private readonly bool _consumeIntermediateAvailability;
         private readonly bool _consumeFinalAvailability;
+        private readonly IReadOnlyCollection<uint> _leaveOut;
         private readonly Dictionary<uint, CraftingListItem> _originalRecipeLookup;
+        private readonly Dictionary<uint, Gate?> _gates = new();
+        private readonly Dictionary<uint, int> _bought = new();
+        private CraftingListItem? _original;
 
         public Planner(CraftingListDefinition list, CraftingListPlannerOptions options)
         {
@@ -41,6 +74,7 @@ public static class CraftingListPlanner
             _useRetainers = options.UseRetainerCraftableAvailability;
             _consumeIntermediateAvailability = options.ConsumeIntermediateAvailability;
             _consumeFinalAvailability = options.ConsumeFinalAvailability;
+            _leaveOut = options.LeaveOut ?? [];
             _availability = new AvailabilityLedger(_useRetainers);
             _originalRecipeLookup = [];
             foreach (var item in list.Recipes)
@@ -51,10 +85,18 @@ public static class CraftingListPlanner
 
         public CraftingListPlan Build()
         {
+            var skippedCrafted = 0;
+            var remembered     = new List<string>();
             foreach (var item in GetOriginalRecipesInDependencyOrder())
             {
-                if (item.Options.Skipping || item.Quantity <= 0)
+                if (item.Options.Skipping || item.Quantity <= 0 || _leaveOut.Contains(item.RecipeId))
                 {
+                    continue;
+                }
+
+                if (_list.SkipCraftedRecipes && QuestManager.IsRecipeComplete(item.RecipeId))
+                {
+                    skippedCrafted++;
                     continue;
                 }
 
@@ -64,7 +106,27 @@ public static class CraftingListPlanner
                     continue;
                 }
 
+                if (SkippedRecipes.IsRemembered(item.RecipeId))
+                {
+                    remembered.Add(recipe.Value.ItemResult.Value.Name.ExtractText());
+                    continue;
+                }
+
+                _original = item;
                 PlanOriginalRecipe(item, recipe.Value);
+            }
+            // the buy run subtracts the bags again, so a bought craft's target carries what the plan already spent from them
+            foreach (var (itemId, amount) in _bought)
+                AddCount(_plan.Materials, itemId, PurchaseRules.BoughtTarget(amount, _availability.InventoryTaken(itemId)));
+            if (skippedCrafted > 0)
+                GatherBuddy.Log.Information($"[CraftingListPlanner] Skip Logged Recipes left out {skippedCrafted} recipe(s) already in the crafting log for list '{_list.Name}'");
+            SkippedRecipes.LeftOutThisRun.Clear();
+            if (remembered.Count > 0)
+            {
+                SkippedRecipes.LeftOutThisRun.AddRange(remembered);
+                ForkChat.List($"Left out {remembered.Count} remembered recipe(s) that would not start before:", remembered, 10,
+                    tone: Communicator.Tone.Info);
+                GatherBuddy.Log.Warning($"[CraftingListPlanner] Remembered recipes left out of list '{_list.Name}': {string.Join(", ", remembered)}");
             }
 
             return _plan;
@@ -132,14 +194,16 @@ public static class CraftingListPlanner
 
             remainingItemCount -= _availability.ConsumePlanned(resultItemId, remainingItemCount);
 
-            if (_list.SkipIfEnough && _list.SkipFinalIfEnough && _consumeFinalAvailability)
+            // fork: upstream also asked for SkipIfEnough here, which tied held final crafts to the precraft rule for no reason of its own
+            if (_list.SkipFinalIfEnough && _consumeFinalAvailability)
             {
-                var consumedInventory = _availability.ConsumeInventory(resultItemId, remainingItemCount);
+                var onlyHq = _list.OnlyHqCountsFor(item.RecipeId);
+                var consumedInventory = _availability.ConsumeInventory(resultItemId, remainingItemCount, onlyHq);
                 remainingItemCount -= consumedInventory;
                 var consumedRetainers = 0;
                 if (_useRetainers)
                 {
-                    consumedRetainers = _availability.ConsumeRetainers(resultItemId, remainingItemCount);
+                    consumedRetainers = _availability.ConsumeRetainers(resultItemId, remainingItemCount, onlyHq);
                     remainingItemCount -= consumedRetainers;
                 }
 
@@ -153,6 +217,21 @@ public static class CraftingListPlanner
             if (remainingItemCount <= 0)
             {
                 return;
+            }
+
+            var gate = Gate(recipe);
+            switch (GateRules.Decide(gate, _list.EffectiveBuyFinals, MaterialSourceClassifier.IsSoldForGil(resultItemId)))
+            {
+                case Gated.Buy:
+                    AddCount(_bought, resultItemId, remainingItemCount);
+                    _plan.BoughtInstead.Add(new PlanSourced(resultItemId, remainingItemCount, gate?.Need));
+                    return;
+                case Gated.Block:
+                    _plan.OutOfReach.Add(new PlanGated(item.RecipeId, Name(recipe), gate!.Value.Need, true));
+                    return;
+                case Gated.Defer:
+                    _plan.Deferred.Add(new PlanGated(item.RecipeId, Name(recipe), gate!.Value.Need, true));
+                    break;
             }
 
             var craftCount = DivideRoundUp(remainingItemCount, (int)recipe.AmountResult);
@@ -172,7 +251,7 @@ public static class CraftingListPlanner
             {
                 var itemDemand = qualityPolicy.GetDemand(itemId).Scale(craftCount);
                 AddDemand(_plan.IngredientDemands, itemId, itemDemand);
-                var subRecipe = ResolveSubRecipe(itemId);
+                var subRecipe = ResolveSubRecipe(itemId, recipe);
                 if (!subRecipe.HasValue)
                 {
                     AddCount(_plan.Materials, itemId, itemDemand.Total);
@@ -182,6 +261,27 @@ public static class CraftingListPlanner
                 AddCount(_plan.Precrafts, itemId, itemDemand.Total);
                 PlanPrecraftDemand(subRecipe.Value, itemDemand);
             }
+        }
+
+        private static string Name(Recipe recipe)
+            => recipe.ItemResult.Value.Name.ExtractText();
+
+        private Gate? Gate(Recipe recipe)
+        {
+            if (_gates.TryGetValue(recipe.RowId, out var gate))
+                return gate;
+
+            try
+            {
+                gate = CraftingGameInterop.GateFor(recipe);
+            }
+            catch (Exception e)
+            {
+                GatherBuddy.Log.Warning($"[CraftingListPlanner] the gates of recipe {recipe.RowId} could not be read: {e.Message}");
+                gate = null;
+            }
+
+            return _gates[recipe.RowId] = gate;
         }
 
         private void PlanPrecraftDemand(Recipe recipe, IngredientQualityDemand itemDemand)
@@ -207,6 +307,24 @@ public static class CraftingListPlanner
                 return;
             }
 
+            var gate = Gate(recipe);
+            switch (GateRules.Decide(gate, _list.EffectiveBuyPrecrafts, MaterialSourceClassifier.IsSoldForGil(resultItemId)))
+            {
+                case Gated.Buy:
+                    _plan.Precrafts[resultItemId] = Math.Max(0, _plan.Precrafts.GetValueOrDefault(resultItemId) - remainingDemand.Total);
+                    AddCount(_bought, resultItemId, remainingDemand.Total);
+                    _plan.BoughtInstead.Add(new PlanSourced(resultItemId, remainingDemand.Total, gate?.Need));
+                    return;
+                case Gated.Block:
+                    if (_original is { } original)
+                        _plan.Blocked.Add(new PlanGated(original.RecipeId, RecipeManager.GetRecipe(original.RecipeId) is { } final ? Name(final) : $"recipe {original.RecipeId}",
+                            GateRules.Blocked(Name(recipe), gate!.Value.Need), true));
+                    return;
+                case Gated.Defer:
+                    _plan.Deferred.Add(new PlanGated(recipe.RowId, Name(recipe), gate!.Value.Need, false));
+                    break;
+            }
+
             var craftCount = DivideRoundUp(remainingDemand.Total, (int)recipe.AmountResult);
             AddRecipe(_plan.Recipes, recipe.RowId, craftCount, false);
 
@@ -218,7 +336,7 @@ public static class CraftingListPlanner
             PlanIngredients(recipe, craftCount, false);
         }
 
-        private Recipe? ResolveSubRecipe(uint itemId)
+        private Recipe? ResolveSubRecipe(uint itemId, Recipe parent)
         {
             if (_list.PrecraftRecipeOverrides.TryGetValue(itemId, out var overrideRecipeId))
             {
@@ -228,7 +346,7 @@ public static class CraftingListPlanner
                     return overrideRecipe;
                 }
             }
-            return RecipeManager.GetRecipeForItem(itemId);
+            return RecipeManager.GetRecipeForItem(itemId, parent);
         }
 
         private CraftingQualityPolicy ResolveQualityPolicy(Recipe recipe, bool isOriginalRecipe)
@@ -293,6 +411,10 @@ public static class CraftingListPlanner
         private readonly Dictionary<uint, PlannedAvailability> _plannedAvailable = [];
         private readonly Dictionary<uint, (int NQ, int HQ)> _inventoryAvailable = [];
         private readonly Dictionary<uint, (int NQ, int HQ)> _retainerAvailable = [];
+        private readonly Dictionary<uint, int> _inventoryTaken = new();
+
+        public int InventoryTaken(uint itemId)
+            => _inventoryTaken.GetValueOrDefault(itemId);
 
         public AvailabilityLedger(bool useRetainers)
         {
@@ -326,8 +448,12 @@ public static class CraftingListPlanner
             return consumed;
         }
 
-        public int ConsumeInventory(uint itemId, int requested)
-            => ConsumeTotal(_inventoryAvailable, itemId, requested, GetInventorySplitCounts);
+        public int ConsumeInventory(uint itemId, int requested, bool onlyHq = false)
+        {
+            var taken = ConsumeTotal(_inventoryAvailable, itemId, requested, GetInventorySplitCounts, onlyHq);
+            _inventoryTaken[itemId] = InventoryTaken(itemId) + taken;
+            return taken;
+        }
 
         public IngredientQualityDemand ConsumePlanned(uint itemId, IngredientQualityDemand demand)
         {
@@ -352,16 +478,20 @@ public static class CraftingListPlanner
         }
 
         public IngredientQualityDemand ConsumeInventory(uint itemId, IngredientQualityDemand demand)
-            => ConsumeSplit(_inventoryAvailable, itemId, demand, GetInventorySplitCounts);
+        {
+            var left = ConsumeSplit(_inventoryAvailable, itemId, demand, GetInventorySplitCounts);
+            _inventoryTaken[itemId] = InventoryTaken(itemId) + demand.Total - left.Total;
+            return left;
+        }
 
         public IngredientQualityDemand ConsumeRetainers(uint itemId, IngredientQualityDemand demand)
             => _useRetainers
                 ? ConsumeSplit(_retainerAvailable, itemId, demand, GetRetainerSplitCounts)
                 : demand;
 
-        public int ConsumeRetainers(uint itemId, int requested)
+        public int ConsumeRetainers(uint itemId, int requested, bool onlyHq = false)
             => _useRetainers
-                ? ConsumeTotal(_retainerAvailable, itemId, requested, GetRetainerSplitCounts)
+                ? ConsumeTotal(_retainerAvailable, itemId, requested, GetRetainerSplitCounts, onlyHq)
                 : 0;
 
         public void AddPlanned(uint itemId, int amount, PlannedOutputQuality outputQuality = PlannedOutputQuality.Unknown)
@@ -389,7 +519,8 @@ public static class CraftingListPlanner
             Dictionary<uint, (int NQ, int HQ)> ledger,
             uint itemId,
             int requested,
-            Func<uint, (int NQ, int HQ)> valueFactory)
+            Func<uint, (int NQ, int HQ)> valueFactory,
+            bool onlyHq = false)
         {
             if (requested <= 0)
             {
@@ -402,18 +533,7 @@ public static class CraftingListPlanner
                 ledger[itemId] = available;
             }
 
-            var totalAvailable = available.NQ + available.HQ;
-            if (totalAvailable <= 0)
-            {
-                return 0;
-            }
-
-            var consumed = Math.Min(requested, totalAvailable);
-            var remainingNQ = available.NQ;
-            var remainingHQ = available.HQ;
-            var consumeNQ = Math.Min(consumed, remainingNQ);
-            remainingNQ -= consumeNQ;
-            remainingHQ = Math.Max(0, remainingHQ - (consumed - consumeNQ));
+            var (consumed, remainingNQ, remainingHQ) = ForkLogic.QueueRules.TakeHeld(available.NQ, available.HQ, requested, onlyHq);
             ledger[itemId] = (remainingNQ, remainingHQ);
             return consumed;
         }

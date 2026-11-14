@@ -15,6 +15,8 @@ public partial class VulcanWindow
             return;
         }
 
+        Helpers.RunChat.Begin(ForkLogic.TextRules.KindLabel(ForkLogic.TextRules.Crafting, list.Name));
+        list.StartTries();
         if (list.QuickSynthAll)
         {
             GatherBuddy.Log.Debug($"[VulcanWindow] Quick Synth All active (PreferNQ={list.QuickSynthAllPreferNQ}, PrecraftsOnly={list.QuickSynthAllPrecraftsOnly})");

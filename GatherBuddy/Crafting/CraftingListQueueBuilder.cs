@@ -1,6 +1,7 @@
 using GatherBuddy.Utilities;
 using Lumina.Excel.Sheets;
 using System.Collections.Generic;
+using GatherBuddy.ForkLogic;
 
 namespace GatherBuddy.Crafting;
 
@@ -116,18 +117,12 @@ public static class CraftingListQueueBuilder
     {
         var precrafts = recipes.FindAll(recipe => !recipe.IsOriginalRecipe);
         var finalProducts = new List<CraftingListItem>(originalRecipesList);
-        var sortedPrecrafts = new List<CraftingListItem>();
-        var processed = new HashSet<uint>();
-
-        var precraftsByJob = GroupByCraftType(precrafts);
-
-        foreach (var jobGroup in precraftsByJob)
-        {
-            foreach (var recipeItem in jobGroup.Items)
-            {
-                ProcessRecipeWithDependencies(recipeItem, precrafts, processed, sortedPrecrafts);
-            }
-        }
+        // fork: a precraft may use another class's recipe for its item, so a dependency is found by what it makes
+        var sortedPrecrafts = QueueRules.ProducersFirst(
+            GroupByCraftType(precrafts).SelectMany(g => g.Items),
+            r => r.RecipeId,
+            r => RecipeManager.GetRecipe(r.RecipeId)?.ItemResult.RowId ?? 0,
+            r => RecipeManager.GetRecipe(r.RecipeId) is { } recipe ? RecipeManager.GetIngredients(recipe).Select(i => i.itemId) : Enumerable.Empty<uint>());
 
         var result = new List<CraftingListItem>();
         var attachedFinalRecipeIds = new HashSet<uint>();
@@ -162,41 +157,5 @@ public static class CraftingListQueueBuilder
         var groups = recipes.GroupInOrder(r => RecipeManager.GetRecipe(r.RecipeId)?.CraftType.RowId ?? uint.MaxValue);
         groups.Sort(static (a, b) => a.Key.CompareTo(b.Key));
         return groups;
-    }
-
-    private static void ProcessRecipeWithDependencies(
-        CraftingListItem recipeItem,
-        List<CraftingListItem> allRecipes,
-        HashSet<uint> processed,
-        List<CraftingListItem> result)
-    {
-        if (processed.Contains(recipeItem.RecipeId))
-        {
-            return;
-        }
-
-        var recipe = RecipeManager.GetRecipe(recipeItem.RecipeId);
-        if (!recipe.HasValue)
-        {
-            return;
-        }
-
-        foreach (var (itemId, _) in RecipeManager.GetIngredients(recipe.Value))
-        {
-            var depRecipe = RecipeManager.GetRecipeForItem(itemId);
-            if (!depRecipe.HasValue)
-            {
-                continue;
-            }
-
-            var depItem = allRecipes.Find(r => r.RecipeId == depRecipe.Value.RowId && !r.IsOriginalRecipe);
-            if (depItem != null)
-            {
-                ProcessRecipeWithDependencies(depItem, allRecipes, processed, result);
-            }
-        }
-
-        processed.Add(recipeItem.RecipeId);
-        result.Add(recipeItem);
     }
 }

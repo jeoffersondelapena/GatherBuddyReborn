@@ -1,0 +1,165 @@
+using System;
+using System.Linq;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
+using GatherBuddy.Crafting;
+using GatherBuddy.ForkLogic;
+using GatherBuddy.Helpers;
+using GatherBuddy.RebornUI.Settings;
+using RebornMaterial;
+
+namespace GatherBuddy.Gui;
+
+// fork: settings and tools that aren't tied to one list or one run's window
+internal static class ForkSettingsPage
+{
+    public static void DrawBuyBeforeGathering()
+    {
+        ForkChoice.Draw("Buy From Vendors (fork)", "master", (int)CraftingListDefinition.Master,
+        [
+            new("Off", "No run visits a vendor. Every list's buying choices are greyed, and a material only a vendor sells stops a run before it sets out."),
+            new("As each list says", "A crafting or gathering run first buys from gil vendors what its own list says to buy (the Materials, Precrafts and "
+              + "Final crafts choices, Items on a gathering list), only what the bags lack, then gathers and crafts. The usual setting; formerly the "
+              + "ticked 'Buy From Vendors Before Gathering (fork)'."),
+            new("Buy whatever is sold on every list", "For a while: every run buys every material, item and precraft a gil vendor sells, whatever its list "
+              + "says; the lists' narrower choices are greyed, not changed, and come back as they were. A list aiming for HQ still buys precrafts only "
+              + "when out of reach, and final crafts are never bought on this switch's account."),
+        ], i =>
+        {
+            (GatherBuddy.Config.VulcanBuyBeforeGathering, GatherBuddy.Config.VulcanBuyEverythingSold) = ListRules.MasterFlags((VendorRuns)i);
+            GatherBuddy.Config.Save();
+        });
+    }
+
+    public static void DrawSprint()
+        => SettingRows.Switch("Sprint When Walking (fork)",
+            "Use Sprint whenever the game allows it on a walk GatherBuddy drives: to a vendor, a summoning bell or a mender, "
+          + "or between gathering spots on foot. Skipped on walks under 30 yalms and while mounted. Your own movement is never touched.",
+            GatherBuddy.Config.SprintWhenWalking, v => GatherBuddy.Config.SprintWhenWalking = v);
+
+    public static void DrawBellZone()
+    {
+        var chosen = CharacterSettings.BellZone;
+        var zones  = BellLocations.Zones();
+        string Label(uint zone)
+            => zone switch
+            {
+                BellRules.Automatic => "Automatic: the town cheapest to teleport to",
+                _                   => zones.FirstOrDefault(z => z.Territory == zone).Name ?? $"zone {zone}",
+            };
+
+        var ids = zones.Select(z => z.Territory).Prepend(BellRules.Automatic).ToList();
+        // the towns are read in the background; the saved choice stays in view meanwhile
+        if (!ids.Contains(chosen))
+            ids.Add(chosen);
+        var labels = ids.ConvertAll(Label);
+        var index  = ids.IndexOf(chosen);
+        if (M3Widgets.RowCombo("Summoning Bell (per character, fork)", ref index, labels,
+                "Where a crafting run goes to take from your retainers when no summoning bell is in sight and the zone it is in has none. "
+              + "Automatic picks the town that is cheapest to teleport to. Saved for the character that is logged in."
+              + (zones.Count == 0 ? " Reading the towns and housing districts..." : ""), true)
+         && index >= 0 && index < ids.Count && ids[index] != chosen)
+            CharacterSettings.BellZone = ids[index];
+    }
+
+    public static void DrawDarkMatterOnly()
+    {
+        var config = GatherBuddy.Config.VulcanRepairConfig;
+        SettingRows.Switch("Repair with dark matter only (fork)",
+            "Every repair GatherBuddy makes goes through the game's Repair window with your dark matter, and no run visits a mender: "
+          + "between crafts (Prioritize NPC repair in Vulcan's settings is ignored) and after a run (every category, armoury chest and bags "
+          + "included); gathering and fishing always repaired this way. A worn piece the character cannot repair by hand, for want of the dark "
+          + "matter grade or the repair class's level, pauses the run at home and says why in chat, in a toast and in the attention note; the "
+          + "run's end lists it again. Off: between crafts and after a run GatherBuddy may visit a mender, as before.",
+            config.DarkMatterOnly, v => config.DarkMatterOnly = v);
+    }
+
+    public static void DrawRepairAfterRun()
+    {
+        var config = GatherBuddy.Config.VulcanRepairConfig;
+        SettingRows.Switch("Repair All Gear After a Run (fork)",
+            "When a crafting run or a gathering run is over, repair every gear category including the armoury chest and bags, then go "
+          + "home unless already there. With Repair with dark matter only (fork) on, by hand where the run ended; otherwise at a mender, picked as "
+          + "a summoning bell is (one in sight, such as one hired into your home, else the nearest in the current zone, else the preferred one in "
+          + "Vulcan's settings, else the one cheapest to teleport to).",
+            config.RepairAfterRun, v => config.RepairAfterRun = v);
+        if (!config.RepairAfterRun)
+            return;
+
+        using var sub = M3SubGroup.Begin();
+        SettingRows.Slider("After-Run Threshold % (fork)",
+            "Repair after the run when any piece of gear is below this condition; 100 means anything not fully repaired.",
+            config.AfterRunThreshold, 1, 100, v => config.AfterRunThreshold = v);
+    }
+
+    public static void DrawResetSettings()
+    {
+        if (M3Widgets.Button("##fork_reset_settings", "Reset settings to policy (fork)", M3ButtonStyle.Outlined, FontAwesomeIcon.Undo,
+                enabled: PolicySettings.SnapshotExists,
+                tooltip: "Apply the agreed settings again (repair, materia, every helper, honk off, fishing data, gearset names). Nothing else changes."))
+            PolicySettings.Apply();
+    }
+
+    public static void DrawResetLists()
+    {
+        var lists = CraftingGatherBridge.ListsManager;
+        if (M3Widgets.Button("##fork_reset_lists", "Reset generated lists (fork)", M3ButtonStyle.Outlined, FontAwesomeIcon.Undo,
+                enabled: GeneratedLists.SnapshotExists && lists != null && !CraftingGatherBridge.IsQueueMode && !GatherBuddy.AutoGather.Enabled,
+                tooltip: "Put every list the generator made (gathering, fishing, crafting) back exactly as it wrote them last: every generated gathering and "
+                  + "fishing list off with all its items ticked for every character, and the folders it no longer uses removed. Hand-made lists stay "
+                  + "as they are.\n"
+                  + "Works while the game runs; with two game windows open, press it in each. Not during a run. The copy being replaced is kept once as "
+                  + "generated-lists.before-reset.json."))
+            GeneratedLists.Restore(lists!);
+    }
+
+    public static void DrawGcMissionLists()
+    {
+        if (M3Widgets.Button("##fork_gc_missions", "GC Mission Lists (fork)", M3ButtonStyle.Outlined, FontAwesomeIcon.ClipboardList,
+                enabled: !GcMissions.Busy,
+                tooltip: $"Refill the crafting list '{MissionRules.SupplyList}' and the gathering list '{MissionRules.ProvisioningList}' with today's Grand "
+                  + "Company supply and provisioning missions.\n"
+                  + "The game holds the missions only while their Timers page is open, so a press opens that page, reads it, and leaves it "
+                  + "open to compare with the lists. A Timers window the press had to open is closed again; one already open stays.\n"
+                  + "Missions differ by character, so the two lists follow the character that is logged in: at login they are rebuilt from that "
+                  + "character's own read of the day, or emptied when it has none.\n"
+                  + "Each press replaces what the two lists held, so earlier days never pile up, and puts every option of the two lists back as "
+                  + "generated: a mission item already held counts as done, an HQ copy is wanted with one try a day, logged recipes and items are never "
+                  + "skipped, what a vendor sells is bought, a precraft out of reach is bought, and nothing is quick-synthesised. What would mean waiting "
+                  + "for a time or weather window is left out. A mission is taken off its list once it is delivered at the personnel officer. Each list "
+                  + "shows its tally of the day. Not during a run."))
+            GcMissions.MakeLists();
+    }
+
+    public static void DrawEverydayButtons()
+    {
+        KeepMarkButton.DrawGreen();
+        ImGui.SameLine();
+        DrawGcMissionLists();
+    }
+
+    public static void DrawResetButtons()
+    {
+        DrawResetLists();
+        ImGui.SameLine();
+        DrawResetSettings();
+    }
+
+    public static void DrawElsewhere()
+    {
+        M3Text.Bullet("Skip Logged Items (fork), Get Only Missing Items (fork) and the Items choice (gather all, buy instead of waiting, buy "
+          + "instead of gathering): on each gathering list, on the Auto-Gather page.");
+        M3Text.Bullet("Skip Logged Recipes (fork), Aim for HQ Final Crafts (fork) with Try Each Once a Day (fork), Get Only Missing Materials (fork), "
+          + "and the Materials, Precrafts, Final crafts and Synthesis choices: on each crafting list, in Vulcan's list editor.");
+        M3Text.Bullet("Get Only Missing Final Crafts works without Get Only Missing Precrafts; GatherBuddy needs both.");
+        M3Text.Bullet("Leave Them Out (fork): in the Craft Status window, while a run waits over crafts it cannot make.");
+        M3Text.Bullet("Restock from Retainers (fork): on each buy list, in the Vendor Buy List window.");
+        M3Text.Bullet("Skip Retainers (fork), Skip Buying (fork), Skip Gathering (fork) and Clear Green Marks (fork): in the Craft Status window.");
+        M3Text.Bullet("Skip Retainers (fork): also on the Auto-Gather page and in the Vendor Buy List window, while that run's retainer part waits.");
+        M3Text.Bullet("Clear Green Marks (fork): in the Vendor Buy List window.");
+        M3Text.Bullet("Clear Green Marks (fork): in the right-click menu of an item marked green.");
+        M3Text.Bullet("Retry skipped (fork): in Vulcan's Crafting Lists page.");
+        M3Text.Bullet("GC Mission Lists (fork): also under the game's Supply & Provisioning Missions window (Timers), while it is open.");
+        M3Text.Bullet("Mount (per character, fork): in the Auto-Gather settings.");
+    }
+}

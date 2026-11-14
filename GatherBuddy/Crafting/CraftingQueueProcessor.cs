@@ -1,4 +1,6 @@
 using Dalamud.Game.ClientState.Conditions;
+using GatherBuddy.ForkLogic;
+using GatherBuddy.Helpers;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
@@ -7,6 +9,7 @@ using GatherBuddy.Plugin;
 using Lumina.Excel.Sheets;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace GatherBuddy.Crafting;
 
@@ -31,6 +34,15 @@ public class CraftingQueueProcessor
     }
 
     private QueueState _currentState = QueueState.Idle;
+
+    // fork: whether this run went anywhere (bell, vendor, gathering) or crafted anything yet; until it has, a pause stays where the run was started
+    private bool _setOut;
+
+    internal bool SetOut
+        => _setOut;
+
+    internal void NoteSetOut(bool setOut)
+        => _setOut |= setOut;
     private CraftingExecutionPlan? _executionPlan = null;
     private int _currentQueueIndex = 0;
     private readonly List<Func<CraftingTasks.TaskResult>> _tasks = [];
@@ -40,6 +52,10 @@ public class CraftingQueueProcessor
     private bool _retainerRestock = false;
     private RetainerTaskExecutor? _retainerExecutor = null;
     private RetainerBellNavigator? _retainerBellNavigator = null;
+    private BellTravel? _bellTravel;
+    private bool _bellTravelTried;
+    private bool _retainersHeld;
+    private (int Bags, int Index) _neededMarkedAt = (-1, -1);
 
     private bool _paused = false;
     private bool _pausedDuringGather = false;
@@ -47,10 +63,22 @@ public class CraftingQueueProcessor
     private int _currentProcessedRecipeCount = 0;
     private int _currentProcessedRecipeTotal = 0;
     private DateTime _craftHangSince = DateTime.MinValue;
+    private int _startRetries;
+    private int _startRetriesIndex = -1;
     private bool _lastCraftWasQuickSynth = false;
     private readonly Dictionary<string, RaphaelSolveRequest> _enqueuedRaphaelRequests = [];
     private uint _jobSwitchRequestedFor = 0u;
     private readonly Dictionary<uint, int> _missingIngredientFailures = [];
+    private readonly HashSet<uint> _deferredForLevel = new();
+    private readonly HashSet<uint> _deferredBehindLevel = new();
+
+    // fork: a pause over crafts the run cannot make; each button's continuation is decided by whoever paused
+    private bool _craftsHeld;
+    private System.Action? _onLeaveOut;
+    private System.Action? _onRecheck;
+    private readonly Dictionary<uint, bool> _hqOutcomes = new();
+    private int _hqBefore;
+    private readonly Dictionary<uint, string> _runReasons = new();
     private string _pauseReason = string.Empty;
 
     private List<CraftingListItem> QueueItems => _executionPlan?.Queue ?? EmptyQueue;
@@ -86,6 +114,13 @@ public class CraftingQueueProcessor
 
     public void StartQueue(CraftingExecutionPlan executionPlan, CraftingListConsumableSettings? listConsumables = null, RaphaelSolveCoordinator? raphaelCoordinator = null)
     {
+        Prepare(executionPlan, listConsumables, raphaelCoordinator);
+        Begin();
+    }
+
+    // fork: a run prepared but not begun can pause over crafts it cannot make before anything moves
+    public void Prepare(CraftingExecutionPlan executionPlan, CraftingListConsumableSettings? listConsumables = null, RaphaelSolveCoordinator? raphaelCoordinator = null)
+    {
         YesAlready.Lock();
         _executionPlan = executionPlan;
         _currentQueueIndex = 0;
@@ -95,10 +130,28 @@ public class CraftingQueueProcessor
         _enqueuedRaphaelRequests.Clear();
         _jobSwitchRequestedFor = 0u;
         _missingIngredientFailures.Clear();
+        _deferredForLevel.Clear();
+        _deferredBehindLevel.Clear();
+        _craftsHeld = false;
+        _onLeaveOut = null;
+        _onRecheck = null;
+        _hqOutcomes.Clear();
+        _runReasons.Clear();
         _pauseReason = string.Empty;
         _retainerRestock = executionPlan.RetainerRestock;
         _retainerExecutor = null;
         _retainerBellNavigator = null;
+        _bellTravel = null;
+        _bellTravelTried = false;
+        _setOut = false;
+        _neededMarkedAt = (-1, -1);
+        _repairedFrom = -1;
+        RepairPause.BeginRun();
+        _currentState = QueueState.WaitingForGather;
+    }
+
+    public void Begin()
+    {
         var hasRetainerWork = _retainerRestock && AllaganTools.Enabled
             && (MaterialTargets.Count > 0 || RetainerPrecraftTargets.Count > 0);
 
@@ -149,6 +202,7 @@ public class CraftingQueueProcessor
 
     public void Update()
     {
+        MarkNeededFromBags();
         if (_paused)
         {
             return;
@@ -208,6 +262,23 @@ public class CraftingQueueProcessor
                     }
                     GatherBuddy.Log.Warning("[CraftingQueueProcessor] Craft hang detected: game idle but craft never started, auto-recovering to WaitingForJobSwitch");
                     _craftHangSince = DateTime.MinValue;
+                    if (_startRetriesIndex != _currentQueueIndex)
+                    {
+                        _startRetriesIndex = _currentQueueIndex;
+                        _startRetries      = 0;
+                    }
+                    if (++_startRetries >= 2 && _currentQueueIndex < QueueItems.Count)
+                    {
+                        var stuck     = QueueItems[_currentQueueIndex];
+                        var stuckItem = RecipeManager.GetRecipe(stuck.RecipeId);
+                        var stuckName = stuckItem != null ? stuckItem.Value.ItemResult.Value.Name.ExtractText() : $"Recipe {stuck.RecipeId}";
+                        Communicator.PrintError($"[GatherBuddy] '{stuckName}' would not start twice, so the game is not offering this recipe; skipping it (fork).");
+                        GatherBuddy.Log.Warning($"[CraftingQueueProcessor] '{stuckName}' (recipe {stuck.RecipeId}) never started after {_startRetries} attempts; skipping it");
+                        SkippedRecipes.Remember(stuck.RecipeId, "would not start");
+                        _runReasons[stuck.RecipeId] = "the game would not start it";
+                        SkipRemainingRecipeInstances(stuck.RecipeId);
+                        break;
+                    }
                     _currentState = QueueState.WaitingForJobSwitch;
                     StateChanged?.Invoke(_currentState);
                 }
@@ -227,11 +298,12 @@ public class CraftingQueueProcessor
     {
         while (_tasks.Count > 0)
         {
-            var result = _tasks[0]();
+            var task   = _tasks[0];
+            var result = task();
             switch (result)
             {
                 case CraftingTasks.TaskResult.Done:
-                _tasks.RemoveAt(0);
+                _tasks.Remove(task);
                 break;
                 case CraftingTasks.TaskResult.Retry:
                 return;
@@ -365,7 +437,7 @@ public class CraftingQueueProcessor
             if (currentRecipe != null)
             {
                 var executionContext = CraftingContextResolver.ResolveExecutionContext(currentItem, currentRecipe.Value, _listConsumables);
-                if (_raphaelCoordinator == null || !CraftingContextResolver.UsesRaphaelSolver(executionContext))
+                if (_raphaelCoordinator == null || !CraftingContextResolver.UsesRaphaelSolver(executionContext) || CraftingGameInterop.CannotStart(currentRecipe.Value))
                 {
                     _currentState = QueueState.ReadyForCraft;
                     StateChanged?.Invoke(_currentState);
@@ -490,7 +562,7 @@ public class CraftingQueueProcessor
 
     private bool EnsureRaphaelSolutionReadyForCurrentCraft(CraftingListItem recipeItem, Recipe recipe, CraftingExecutionContext executionContext)
     {
-        if (_raphaelCoordinator == null || !CraftingContextResolver.UsesRaphaelSolver(executionContext))
+        if (_raphaelCoordinator == null || !CraftingContextResolver.UsesRaphaelSolver(executionContext) || CraftingGameInterop.CannotStart(recipe))
         {
             return true;
         }
@@ -674,6 +746,7 @@ public class CraftingQueueProcessor
         GatherBuddy.Log.Debug($"[CraftingQueueProcessor] Effective solver mode for this craft: {effectiveSolverMode}");
 
         _lastCraftWasQuickSynth = useQuickSynthesis;
+        _hqBefore = HqHeld(recipe.Value.ItemResult.RowId);
         GatherBuddy.Log.Information($"[CraftingQueueProcessor] Starting craft {_currentQueueIndex + 1}/{QueueItems.Count}: {recipe.Value.ItemResult.Value.Name} x{craftQuantity}");
         CraftingGameInterop.StartCraft(recipe.Value, craftQuantity, useQuickSynthesis);
         _currentState = QueueState.Crafting;
@@ -776,6 +849,8 @@ public class CraftingQueueProcessor
             _missingIngredientFailures.Remove(recipe.Value.RowId);
         }
 
+        // an attempt the recipe note refused made nothing, so only a finished craft counts as having set out
+        _setOut |= !cancelled;
         if (cancelled)
         {
             if (IsInventoryFull())
@@ -786,6 +861,19 @@ public class CraftingQueueProcessor
             GatherBuddy.Log.Warning($"[CraftingQueueProcessor] Craft cancelled at index {_currentQueueIndex}");
             CompleteQueue();
             return;
+        }
+
+        if (recipe != null && _executionPlan != null && GatherBuddy.CraftingListManager.GetListByID(_executionPlan.ListId) is { AimForHq: true } list
+         && list.Recipes.Any(r => r.RecipeId == recipe.Value.RowId))
+        {
+            var hq = HqHeld(recipe.Value.ItemResult.RowId) > _hqBefore;
+            _hqOutcomes[recipe.Value.RowId] = hq || _hqOutcomes.GetValueOrDefault(recipe.Value.RowId);
+            if (list.NoteTried(recipe.Value.RowId))
+            {
+                ForkTrace.Info($"only HQ counts: {recipe.Value.ItemResult.Value.Name.ExtractText()} has had its try on '{list.Name}', came out {(hq ? "HQ" : "NQ")}");
+                GatherBuddy.CraftingListManager.SaveList(list);
+                GcMissions.TriedChanged(list);
+            }
         }
 
         if (!_lastCraftWasQuickSynth)
@@ -832,6 +920,32 @@ public class CraftingQueueProcessor
         _craftHangSince = DateTime.MinValue;
         var recipe = RecipeManager.GetRecipe(failure.RecipeId);
         var itemName = recipe != null ? recipe.Value.ItemResult.Value.Name.ExtractText() : $"Recipe {failure.RecipeId}";
+        if (failure.Reason == CraftingGameInterop.CraftPreparationFailureReason.RecipeLocked)
+        {
+            _runReasons[failure.RecipeId] = $"needs {failure.Details}";
+            Communicator.PrintError($"[GatherBuddy] '{itemName}' needs {failure.Details}; skipping it (fork).");
+            GatherBuddy.Log.Warning($"[CraftingQueueProcessor] Skipping '{itemName}' (recipe {failure.RecipeId}): {failure.Details}");
+            SkipRemainingRecipeInstances(failure.RecipeId);
+            return true;
+        }
+        if (failure.Reason == CraftingGameInterop.CraftPreparationFailureReason.JobLevelTooLow)
+        {
+            _runReasons[failure.RecipeId] = $"needs {failure.Details.Split(" (")[0]}, yours is {failure.AvailableNQ}";
+            var end = QueueItems.Count;
+            if (_deferredForLevel.Add(failure.RecipeId))
+            {
+                var deferred = DeferRemainingInstances(failure.RecipeId);
+                Communicator.PrintError($"[GatherBuddy] '{itemName}' needs {failure.Details}; trying it again at the end of the run (fork).");
+                GatherBuddy.Log.Warning($"[CraftingQueueProcessor] Deferred {deferred} instance(s) of '{itemName}' (recipe {failure.RecipeId}) to the end of the run: {failure.Details}");
+            }
+            else
+            {
+                Communicator.PrintError($"[GatherBuddy] '{itemName}' still needs {failure.Details}; skipping it (fork).");
+                GatherBuddy.Log.Warning($"[CraftingQueueProcessor] Skipping '{itemName}' (recipe {failure.RecipeId}): {failure.Details}");
+            }
+            SkipRemainingRecipeInstances(failure.RecipeId, end);
+            return true;
+        }
         var priorFailures = _missingIngredientFailures.GetValueOrDefault(failure.RecipeId);
         var failureContext = failure.Reason switch
         {
@@ -847,26 +961,71 @@ public class CraftingQueueProcessor
             StateChanged?.Invoke(_currentState);
             return true;
         }
-        GatherBuddy.Log.Warning($"[CraftingQueueProcessor] Missing materials caused {failureContext} to fail again for '{itemName}' (recipe {failure.RecipeId}): {failure.Details}. Skipping this and remaining instances of the recipe.");
-        SkipRemainingRecipeInstances(failure.RecipeId);
+        _missingIngredientFailures.Remove(failure.RecipeId);
+        // a precraft put off to the end of the run is not a shortage yet: the craft that needs it follows it there
+        if (failure.ItemId != 0 && _deferredForLevel.Any(id => RecipeManager.GetRecipe(id)?.ItemResult.RowId == failure.ItemId) && _deferredBehindLevel.Add(failure.RecipeId))
+        {
+            var end      = QueueItems.Count;
+            var deferred = DeferRemainingInstances(failure.RecipeId);
+            _runReasons[failure.RecipeId] = $"missing {MissingName(failure)}";
+            Communicator.PrintError($"[GatherBuddy] '{itemName}' is missing {Missing(failure)}, which is tried again at the end of the run; so is this (fork).");
+            GatherBuddy.Log.Warning($"[CraftingQueueProcessor] Deferred {deferred} instance(s) of '{itemName}' (recipe {failure.RecipeId}) behind its precraft: {failure.Details}");
+            SkipRemainingRecipeInstances(failure.RecipeId, end);
+            return true;
+        }
+        GatherBuddy.Log.Warning($"[CraftingQueueProcessor] Missing materials caused {failureContext} to fail again for '{itemName}' (recipe {failure.RecipeId}): {failure.Details}. Pausing for the player.");
+        var short_ = QueueItems.Where(i => !i.Options.Skipping && (i.RecipeId == failure.RecipeId || failure.ItemId != 0 && Needs(i.RecipeId, failure.ItemId)))
+            .Select(i => i.RecipeId).Distinct().ToList();
+        var missing = Missing(failure);
+        PauseForCrafts(short_.Select(id => $"{SkippedRecipes.NameOf(id)} (missing {missing})").ToList(),
+            TextRules.MissingAtCraft(itemName, missing), TextRules.MissingAtCraftReason(itemName, missing),
+            () =>
+            {
+                foreach (var id in short_)
+                {
+                    _runReasons[id] = $"missing {MissingName(failure)}";
+                    SkipRemainingRecipeInstances(id);
+                }
+                ForkTrace.Info($"crafting run: the player leaves out {string.Join(", ", short_.Select(SkippedRecipes.NameOf))}");
+                _currentState = QueueState.WaitingForJobSwitch;
+                StateChanged?.Invoke(_currentState);
+            },
+            () =>
+            {
+                _currentState = QueueState.WaitingForJobSwitch;
+                StateChanged?.Invoke(_currentState);
+            });
         return true;
     }
 
-    private void SkipRemainingRecipeInstances(uint recipeId)
-    {
-        var skippedCount = 0;
-        for (var i = _currentQueueIndex; i < QueueItems.Count; i++)
-        {
-            var queueItem = QueueItems[i];
-            if (queueItem.RecipeId != recipeId || queueItem.Options.Skipping)
-            {
-                continue;
-            }
+    private static bool Needs(uint recipeId, uint itemId)
+        => RecipeManager.GetRecipe(recipeId) is { } recipe && RecipeManager.GetIngredients(recipe).Any(i => i.itemId == itemId);
 
-            queueItem.Options.Skipping = true;
-            skippedCount++;
-            GatherBuddy.Log.Debug($"[CraftingQueueProcessor] Marked queue index {i} for recipe {recipeId} as skipped after repeated missing-material preparation failure");
+    private static unsafe int HqHeld(uint itemId)
+    {
+        var manager = InventoryManager.Instance();
+        return manager == null ? 0 : Math.Max(0, manager->GetInventoryItemCount(itemId, true, false, true));
         }
+
+    private int DeferRemainingInstances(uint recipeId)
+        => QueueRules.AppendCopies(QueueItems, _currentQueueIndex,
+            item => item.RecipeId == recipeId && !item.Options.Skipping,
+            item => new CraftingListItem(item.RecipeId, item.Quantity)
+            {
+                Options = new ListItemOptions { NQOnly = item.Options.NQOnly },
+                IngredientPreferences = item.IngredientPreferences, ConsumableOverrides = item.ConsumableOverrides,
+                IsOriginalRecipe = item.IsOriginalRecipe, CraftSettings = item.CraftSettings, QualityPolicy = item.QualityPolicy,
+            });
+
+    private void SkipRemainingRecipeInstances(uint recipeId, int? end = null)
+    {
+        var skippedCount = QueueRules.MarkRange(QueueItems, _currentQueueIndex, end ?? QueueItems.Count,
+            queueItem => queueItem.RecipeId == recipeId && !queueItem.Options.Skipping,
+            (queueItem, i) =>
+            {
+                queueItem.Options.Skipping = true;
+                GatherBuddy.Log.Debug($"[CraftingQueueProcessor] Marked queue index {i} for recipe {recipeId} as skipped after repeated missing-material preparation failure");
+            });
 
         _missingIngredientFailures.Remove(recipeId);
         GatherBuddy.Log.Warning($"[CraftingQueueProcessor] Marked {skippedCount} remaining instance(s) of recipe {recipeId} to skip");
@@ -891,6 +1050,18 @@ public class CraftingQueueProcessor
         }
 
         GatherBuddy.Log.Warning($"[CraftingQueueProcessor] Skipping '{itemName}' (recipe {recipeId}) - Raphael solution failed: {failureReason ?? "unknown"}");
+        if (TextRules.IsNoSolution(failureReason))
+        {
+            _runReasons[recipeId] = "your stats cannot finish it";
+            Communicator.PrintError($"[GatherBuddy] '{itemName}' cannot be finished with your current stats; skipping it (fork).");
+        }
+        else
+        {
+            var brief = DoctorNote.Brief(failureReason);
+            _runReasons[recipeId] = "no Raphael solution";
+            Communicator.PrintError($"[GatherBuddy] '{itemName}' has no Raphael solution ({brief}); skipping it (fork).");
+            DoctorNote.Set($"the Raphael solver failed in a crafting run ({brief}); recipes that need it are skipped until it solves one again");
+        }
         _currentQueueIndex++;
 
         if (_currentQueueIndex >= QueueItems.Count)
@@ -944,16 +1115,67 @@ public class CraftingQueueProcessor
         }
     }
 
+    private static string MissingName(CraftingGameInterop.CraftPreparationFailure failure)
+        => failure.ItemId == 0
+            ? "materials"
+            : Dalamud.GameData.GetExcelSheet<Item>()?.GetRowOrDefault(failure.ItemId)?.Name.ExtractText() ?? $"item {failure.ItemId}";
+
+    private static string Missing(CraftingGameInterop.CraftPreparationFailure failure)
+        => failure.ItemId == 0
+            ? "materials"
+            : $"{MissingName(failure)} (needs {failure.Needed}, you have {failure.AvailableNQ + failure.AvailableHQ})";
+
+    private void AnnounceRunEnd()
+    {
+        var done   = QueueItems.Where(i => !i.Options.Skipping).Select(i => i.RecipeId).Distinct().ToList();
+        var failed = QueueItems.Select(i => i.RecipeId).Distinct().Where(id => !done.Contains(id))
+            .Select(id => _runReasons.TryGetValue(id, out var why) ? $"{SkippedRecipes.NameOf(id)} ({why})" : SkippedRecipes.NameOf(id)).ToList();
+        if (QueueItems.Count == 0)
+        {
+            Communicator.PrintRun("[GatherBuddy] Run finished: nothing in this list was left to craft (fork).", tone: Communicator.Tone.Info);
+            Dalamud.ToastGui.ShowNormal("GatherBuddy: run finished, nothing left to craft");
+        }
+        else if (failed.Count == 0)
+        {
+            Communicator.PrintRun($"[GatherBuddy] Run finished: all {done.Count} recipe(s) done (fork).", tone: Communicator.Tone.Good);
+            Dalamud.ToastGui.ShowNormal("GatherBuddy: run finished");
+        }
+        else
+        {
+            ForkChat.List($"Run finished: {done.Count} recipe(s) done, {failed.Count} could not be made:", failed, 12);
+            Dalamud.ToastGui.ShowNormal($"GatherBuddy: run finished, {failed.Count} not made");
+        }
+    }
+
     private void CompleteQueue()
     {
         GatherBuddy.Log.Information($"[CraftingQueueProcessor] Queue complete!");
+        AnnounceRunEnd();
+        RepairPause.ListAtEnd();
+        if (CraftingGatherBridge.GatheredInstead is { Count: > 0 } gatheredInstead)
+            ForkChat.List($"{gatheredInstead.Count} item(s) could not be bought, so the run gathered them instead:", gatheredInstead, 12);
+        if (CraftingGatherBridge.BoughtInstead is { Count: > 0 } boughtInstead)
+            ForkChat.List("Bought instead of crafted:", boughtInstead, 12, tone: Communicator.Tone.Info);
+        if (CraftingGatherBridge.LeftOut is { Count: > 0 } leftOut)
+            ForkChat.List("Left out, out of reach:", leftOut, 12, tone: Communicator.Tone.Info);
+        if (_executionPlan != null && GatherBuddy.CraftingListManager.GetListByID(_executionPlan.ListId) is { AimForHq: true } hqList && _hqOutcomes.Count > 0)
+        {
+            var reset = MissionRules.NextReset(DateTime.UtcNow).ToLocalTime().ToString("HH:mm");
+            ForkChat.List("HQ tries:", _hqOutcomes.Select(o => TextRules.HqOutcome(SkippedRecipes.NameOf(o.Key), o.Value, hqList.HqTryOncePerDay, reset)).ToList(), 12,
+                tone: Communicator.Tone.Info);
+        }
+        if (SkippedRecipes.Count > 0)
+            ForkChat.List($"{SkippedRecipes.Count} recipe(s) the game would not start stay out of runs:", SkippedRecipes.Names(), 10,
+                "Retry skipped (fork) on the Crafting Lists page tries them again.", Communicator.Tone.Info);
+        SkippedRecipes.LeftOutThisRun.Clear();
         YesAlready.Unlock();
         GatherBuddy.AutoGather.Enabled = false;
 
         var craftState = CraftingGameInterop.CurrentState;
         var needExitCraft = craftState == CraftingGameInterop.CraftState.IdleBetween ||
                             craftState == CraftingGameInterop.CraftState.WaitFinish ||
-                            craftState == CraftingGameInterop.CraftState.QuickSynthesis;
+                            craftState == CraftingGameInterop.CraftState.QuickSynthesis ||
+                            Dalamud.Conditions[ConditionFlag.Crafting];
         if (needExitCraft)
         {
             GatherBuddy.Log.Debug($"[CraftingQueueProcessor] Queueing TaskExitCraft to close crafting log");
@@ -963,6 +1185,11 @@ public class CraftingQueueProcessor
         _currentState = QueueState.Complete;
         StateChanged?.Invoke(_currentState);
         QueueCompleted?.Invoke();
+        KeepMarks.EndRun(CraftingGatherBridge.KeepRun);
+        RunChat.End();
+        // fork: a run with nothing left to craft went nowhere, so it does no after-run trip
+        if (QueueItems.Count > 0 && _currentQueueIndex >= QueueItems.Count && AfterRunRepair.Wanted(false))
+            AfterRunRepair.Start("crafting run done", false);
     }
 
     private static string GetJobName(uint jobId)
@@ -1001,7 +1228,7 @@ public class CraftingQueueProcessor
 
             var jobName = GetJobName(jobId);
             GatherBuddy.Log.Error($"[CraftingQueueProcessor] No gearset found for {jobName} (Job ID: {jobId})");
-            Dalamud.Chat.PrintError($"[GatherBuddy] Cannot continue crafting: No gearset found for {jobName}. Please create a gearset for this job.");
+            Communicator.PrintRun($"[GatherBuddy] Cannot continue crafting: No gearset found for {jobName}. Please create a gearset for this job.");
             CompleteQueue();
         }
         catch (Exception ex)
@@ -1094,10 +1321,18 @@ public class CraftingQueueProcessor
             _tasks.Add(() => CraftingTasks.TaskExitCraft());
         }
 
+        // fork: with dark matter only there is no mender to fall back on; what the character cannot repair by hand pauses the run at home
+        if (RepairPause.DarkMatterOnly)
+        {
+            QueueSelfRepairOnly();
+            return;
+        }
+
         var canSelfRepair = RepairManager.CanRepairAny();
         var hasRepairNPC = RepairManager.RepairNPCNearby(out var npc);
         var prioritizeNPC = GatherBuddy.Config.VulcanRepairConfig.PrioritizeNPCRepair;
         var preferredNPC = GatherBuddy.Config.VulcanRepairConfig.PreferredRepairNPC;
+        ForkTrace.Info($"repair (crafting): lowest gear condition {RepairManager.GetMinEquippedPercent()}%, self repair possible={canSelfRepair}, repair NPC nearby={hasRepairNPC}, prioritize NPC={prioritizeNPC}, preferred NPC={(preferredNPC?.Name ?? "none")}");
 
         if (prioritizeNPC && preferredNPC != null)
         {
@@ -1207,14 +1442,88 @@ public class CraftingQueueProcessor
         _tasks.Add(() => { CompleteQueue(); return CraftingTasks.TaskResult.Abort; });
     }
 
+    // the lowest condition when the Repair window was last used, -1 once the gear is whole again
+    private int _repairedFrom = -1;
+
+    private void QueueSelfRepairOnly()
+    {
+        var threshold = GatherBuddy.Config.VulcanRepairConfig.RepairThreshold;
+        var before    = RepairManager.GetMinEquippedPercent();
+        // a second pass at the same condition means the game refused what the rule allowed
+        var why = RepairManager.EquippedCheck(c => Math.Ceiling(c / 300.0) < threshold).Blocker(threshold)
+         ?? (_repairedFrom >= 0 && before <= _repairedFrom ? RepairRules.StillWorn(threshold) : null);
+        ForkTrace.Info($"repair (crafting): lowest gear condition {before}%, dark matter only, {(why == null ? "repairing by hand" : $"paused: {why}")}");
+        if (why != null)
+        {
+            _tasks.Add(() =>
+            {
+                _currentState = QueueState.WaitingForJobSwitch;
+                StateChanged?.Invoke(_currentState);
+                PauseForRepair(why);
+                return CraftingTasks.TaskResult.Done;
+            });
+            return;
+        }
+
+        _repairedFrom = before;
+        _tasks.Add(() => CraftingTasks.TaskOpenRepairWindow());
+        _tasks.Add(() => CraftingTasks.TaskShowRepairCategory(RepairRules.Category.Equipped));
+        _tasks.Add(() => CraftingTasks.TaskExecuteRepair(isSelfRepair: true));
+        _tasks.Add(() => CraftingTasks.TaskWaitForRepairAutoClose());
+        _tasks.Add(() => CraftingTasks.TaskCloseRepairWindow());
+        _tasks.Add(() =>
+        {
+            if (!NeedsRepair())
+                _repairedFrom = -1;
+
+            TransitionFromRepairComplete();
+            return CraftingTasks.TaskResult.Done;
+        });
+    }
+
+    private void PauseForRepair(string why)
+    {
+        _repairedFrom = -1;
+        RepairPause.Paused(TextRules.Crafting, why);
+        Communicator.PrintRun(TextRules.RunStopped(TextRules.Crafting, why));
+        Pause($"Paused: {why}. Fix the cause and press Resume.");
+        if (_setOut)
+            PauseHome.Request("repair");
+        else
+            ForkTrace.Info("crafting run paused for repair before it went anywhere, so it stays where it was started");
+    }
+
     private void QueueRetainerBellNavigationTasks()
     {
+        if (RetainerWithdrawalNeeded() == false)
+        {
+            ForkTrace.Info("retainer stage: Allagan Tools shows nothing this run needs in your retainers, so no bell");
+            TransitionFromRetainerWithdrawComplete();
+            return;
+        }
+
         var bell = RetainerTaskExecutor.FindNearestBellForNavigation();
+        if (bell == null && !_bellTravelTried)
+        {
+            _bellTravelTried = true;
+            _setOut          = true;
+            var travel = _bellTravel = new BellTravel();
+            _tasks.Add(travel.Tick);
+            _tasks.Add(() =>
+            {
+                _bellTravel = null;
+                if (travel.Failure != null)
+                    PauseRetainersStoppedShort($"no summoning bell could be reached ({travel.Failure})");
+                else
+                    QueueRetainerBellNavigationTasks();
+                return CraftingTasks.TaskResult.Done;
+            });
+            return;
+        }
+
         if (bell == null)
         {
-            GatherBuddy.Log.Warning("[CraftingQueueProcessor] No retainer bell found in current zone, skipping navigation");
-            _currentState = QueueState.WithdrawingFromRetainer;
-            QueueRetainerWithdrawalTasks();
+            PauseRetainersStoppedShort("no summoning bell was in sight where the trip ended");
             return;
         }
 
@@ -1226,6 +1535,8 @@ public class CraftingQueueProcessor
             QueueRetainerWithdrawalTasks();
             return;
         }
+
+        _setOut = true;
 
         _tasks.Add(() =>
         {
@@ -1260,6 +1571,14 @@ public class CraftingQueueProcessor
         RefreshRetainerRestockPlanForWithdrawal();
         GatherBuddy.Log.Debug($"[CraftingQueueProcessor] Building retainer withdrawal plan ({RetainerPrecraftTargets.Count} craftable pull target(s), {MaterialTargets.Count} leaf material(s))");
 
+        var (combinedItems, qualityTargets) = RetainerWithdrawalTargets();
+        _retainerExecutor = new RetainerTaskExecutor(combinedItems, qualityTargets, RetainerPrecraftTargets.Keys.ToHashSet());
+
+        QueueRetainerWithdrawalExecutionTasks();
+    }
+
+    private (Dictionary<uint, int> Items, Dictionary<uint, IngredientQualityDemand> Quality) RetainerWithdrawalTargets()
+    {
         var combinedItems = new Dictionary<uint, int>(MaterialTargets);
         foreach (var (k, v) in RetainerPrecraftTargets)
         {
@@ -1273,10 +1592,15 @@ public class CraftingQueueProcessor
             }
         }
 
-        var qualityTargets = _executionPlan?.BuildQualityTargetsForItems(combinedItems) ?? [];
-        _retainerExecutor = new RetainerTaskExecutor(combinedItems, qualityTargets, [.. RetainerPrecraftTargets.Keys]);
+        return (combinedItems, _executionPlan?.BuildQualityTargetsForItems(combinedItems) ?? new Dictionary<uint, IngredientQualityDemand>());
+    }
 
-        QueueRetainerWithdrawalExecutionTasks();
+    // fork: answered from Allagan Tools' record before any bell, on the plan made at Start (planning again repeats its chat lines);
+    // null when the record knows no retainers, and the bell decides as before
+    private bool? RetainerWithdrawalNeeded()
+    {
+        var (items, quality) = RetainerWithdrawalTargets();
+        return RetainerTaskExecutor.WouldTakeAnything(items, quality, RetainerPrecraftTargets.Keys.ToHashSet());
     }
 
     private void RefreshRetainerRestockPlanForWithdrawal()
@@ -1380,9 +1704,28 @@ public class CraftingQueueProcessor
 
         _tasks.Add(() =>
         {
+            if (_retainerExecutor?.IsAborted == true)
+            {
+                var bagsFull = _retainerExecutor.FullBags;
+                _retainerExecutor = null;
+                _currentState     = QueueState.NavigatingToRetainerBell;
+                PauseRetainersStoppedShort(bagsFull ? PurchaseRules.BagsFull : "the summoning bell or the retainer window did not respond");
+            }
+            else
+            {
             TransitionFromRetainerWithdrawComplete();
+            }
             return CraftingTasks.TaskResult.Done;
         });
+    }
+
+    // fork: same pause as a buying or gathering shortfall
+    private void PauseRetainersStoppedShort(string why)
+    {
+        _retainersHeld = true;
+        var (items, quality) = RetainerWithdrawalTargets();
+        var held = RetainerTaskExecutor.WouldTake(items, quality, RetainerPrecraftTargets.Keys.ToHashSet());
+        PauseStoppedShort(TextRules.Retainers, why, held?.Select(kv => $"{ForkTrace.ItemName(kv.Key)} x{kv.Value}").ToList() ?? []);
     }
 
     private unsafe void TransitionFromRetainerWithdrawComplete()
@@ -1411,7 +1754,7 @@ public class CraftingQueueProcessor
 
         _currentState = QueueState.WaitingForGather;
         StateChanged?.Invoke(_currentState);
-        CraftingGatherBridge.CreateGatherListForMissingIngredients(MaterialTargets);
+        CraftingGatherBridge.BeginGathering(MaterialTargets);
     }
     private void RebuildQueueAndMaterialsFromCurrentInventory()
     {
@@ -1558,7 +1901,8 @@ public class CraftingQueueProcessor
         return nearest;
     }
 
-    public void Pause(string? reason = null)
+    // fork: a pause that waits for the player marks what the rest of the run needs; the collectables turn-in resumes by itself
+    public void Pause(string? reason = null, bool forPlayer = true)
     {
         if (_paused || _currentState == QueueState.Complete || _currentState == QueueState.Idle)
         {
@@ -1573,12 +1917,16 @@ public class CraftingQueueProcessor
             GatherBuddy.Log.Debug("[CraftingQueueProcessor] Pausing retainer bell navigation");
             _retainerBellNavigator?.Stop();
             _retainerBellNavigator = null;
+            _bellTravel?.Stop();
+            _bellTravel = null;
+            _bellTravelTried = false;
         }
         _tasks.Clear();
         YesAlready.Unlock();
 
         if (_currentState == QueueState.WaitingForGather)
         {
+            CraftingGatherBridge.PauseBuying();
             var gatherList = CraftingGatherBridge.GetTemporaryGatherList();
             if (gatherList != null)
             {
@@ -1589,9 +1937,23 @@ public class CraftingQueueProcessor
                 CraftingGatherBridge.PreserveListOnDisable = false;
             }
         }
+
+        if (forPlayer)
+            MarkStillNeeded();
+    }
+
+    private enum Skip
+    {
+        Nothing,
+        Buying,
+        Retainers,
+        Crafts,
     }
 
     public void Resume()
+        => Resume(Skip.Nothing);
+
+    private void Resume(Skip skip)
     {
         if (!_paused)
         {
@@ -1602,6 +1964,29 @@ public class CraftingQueueProcessor
         _paused = false;
         _pauseReason = string.Empty;
         YesAlready.Lock();
+
+        if (_retainersHeld)
+        {
+            _retainersHeld = false;
+            if (skip == Skip.Retainers)
+            {
+                ForkTrace.Info("crafting run: retainers skipped by the player");
+                TransitionFromRetainerWithdrawComplete();
+                return;
+            }
+        }
+
+        if (_craftsHeld)
+        {
+            _craftsHeld = false;
+            var (leaveOut, recheck) = (_onLeaveOut, _onRecheck);
+            (_onLeaveOut, _onRecheck) = (null, null);
+            if (skip == Skip.Crafts)
+                leaveOut?.Invoke();
+            else
+                recheck?.Invoke();
+            return;
+        }
 
         if (_currentState == QueueState.NavigatingToRetainerBell)
         {
@@ -1624,6 +2009,9 @@ public class CraftingQueueProcessor
 
             return;
         }
+
+        if (_currentState == QueueState.WaitingForGather && (skip == Skip.Buying ? CraftingGatherBridge.SkipBuying() : CraftingGatherBridge.ResumeBuying()))
+            return;
 
         if (_pausedDuringGather && _currentState == QueueState.WaitingForGather)
         {
@@ -1657,6 +2045,9 @@ public class CraftingQueueProcessor
         _tasks.Clear();
         _retainerBellNavigator?.Stop();
         _retainerBellNavigator = null;
+        _bellTravel?.Stop();
+        _bellTravel = null;
+        _retainersHeld = false;
         YesAlready.Unlock();
 
         GatherBuddy.AutoGather.Enabled = false;
@@ -1698,12 +2089,21 @@ public class CraftingQueueProcessor
         _currentProcessedRecipeTotal = 0;
         _craftHangSince = DateTime.MinValue;
         _missingIngredientFailures.Clear();
+        _deferredForLevel.Clear();
+        _deferredBehindLevel.Clear();
+        _craftsHeld = false;
+        _onLeaveOut = null;
+        _onRecheck = null;
+        _runReasons.Clear();
         _enqueuedRaphaelRequests.Clear();
         _jobSwitchRequestedFor = 0u;
         _retainerRestock = false;
         _retainerExecutor = null;
         _retainerBellNavigator?.Stop();
         _retainerBellNavigator = null;
+        _bellTravel?.Stop();
+        _bellTravel = null;
+        _retainersHeld = false;
     }
 
     public void TestRepair()
@@ -1721,10 +2121,136 @@ public class CraftingQueueProcessor
         return inventoryManager != null && inventoryManager->GetEmptySlotsInBag() == 0;
     }
 
+    public bool PausedInGathering
+        => _paused && _pausedDuringGather && _currentState == QueueState.WaitingForGather;
+
+    public bool PausedInBuying
+        => _paused && _currentState == QueueState.WaitingForGather && CraftingGatherBridge.BuyingHeld;
+
+    public void PauseGatheringStoppedShort(string? reason, IReadOnlyList<string> missing)
+        => PauseStoppedShort(TextRules.Gathering, reason, missing);
+
+    public void PauseStoppedShort(string part, string? reason, IReadOnlyList<string> missing, string? message = null, string? status = null)
+    {
+        Communicator.PrintRun(message ?? TextRules.StoppedShort(part, reason));
+        var what = part switch { TextRules.BuyList => "buying", TextRules.Retainers => "retainer", _ => "gathering" };
+        ForkTrace.Info($"crafting run paused in its {what} part: {reason}; still missing: " + (missing.Count == 0 ? "nothing" : string.Join(", ", missing)));
+        if (missing.Count > 0)
+            ForkChat.List(part == TextRules.Retainers ? "Your retainers hold for this run:" : "Still missing:", missing, 12);
+        Pause(status ?? TextRules.StoppedShortReason(part, reason));
+        if (part == TextRules.Gathering)
+            return;
+        if (_setOut)
+            PauseHome.Request(what);
+        else
+            ForkTrace.Info($"crafting run paused in its {what} part before it went anywhere, so it stays where it was started");
+    }
+
+    public void SkipBuying()
+    {
+        if (PausedInBuying)
+            Resume(Skip.Buying);
+    }
+
+    public bool PausedInRetainers
+        => _paused && _retainersHeld;
+
+    public bool PausedForCrafts
+        => _paused && _craftsHeld;
+
+    public void LeaveOut()
+    {
+        if (PausedForCrafts)
+            Resume(Skip.Crafts);
+    }
+
+    public void PauseForCrafts(IReadOnlyList<string> crafts, string message, string status, System.Action leaveOut, System.Action recheck)
+    {
+        _craftsHeld = true;
+        _onLeaveOut = leaveOut;
+        _onRecheck  = recheck;
+        Communicator.PrintRun(message);
+        ForkTrace.Info($"crafting run paused over crafts it cannot make: {string.Join("; ", crafts)}");
+        ForkChat.List("Cannot make:", crafts, 12);
+        Pause(status);
+        if (_setOut)
+            PauseHome.Request("crafting");
+        else
+            ForkTrace.Info("crafting run paused before it went anywhere, so it stays where it was started");
+    }
+
+    public void SkipRetainers()
+    {
+        if (PausedInRetainers)
+            Resume(Skip.Retainers);
+    }
+
+    public void CraftWithWhatIsGathered()
+    {
+        if (!PausedInGathering)
+            return;
+
+        ForkTrace.Info("crafting run: gathering skipped by the player, crafting with what is here");
+        _pausedDuringGather = false;
+        CraftingGatherBridge.DeleteTemporaryGatherList();
+        Resume();
+    }
+
     private void PauseForInventoryFull(string message)
     {
         var pauseReason = $"{message} Clear inventory, then press Resume to continue the current queue.";
         GatherBuddy.Log.Warning($"[CraftingQueueProcessor] {pauseReason}");
+        Communicator.PrintRun("[GatherBuddy] Run paused: your bags are full. Make room, then press Resume in the Craft Status window (fork).");
         Pause(pauseReason);
+        if (_setOut)
+            PauseHome.Request("crafting");
+        else
+            ForkTrace.Info("crafting run paused before it went anywhere, so it stays where it was started");
+    }
+
+    private void MarkStillNeeded()
+        => KeepMarks.MarkPause(CraftingGatherBridge.KeepRun, StillNeededFromBags());
+
+    private void MarkNeededFromBags()
+    {
+        var at = (KeepMarks.BagChanges, _currentQueueIndex);
+        if (at == _neededMarkedAt || _currentState is QueueState.Idle or QueueState.Complete)
+            return;
+
+        _neededMarkedAt = at;
+        KeepMarks.MarkNeeded(CraftingGatherBridge.KeepRun, StillNeededFromBags());
+    }
+
+    // What the plan counted as already owned: selling it while paused leaves a later recipe short.
+    private unsafe List<(uint ItemId, int Count)> StillNeededFromBags()
+    {
+        var need    = new Dictionary<uint, int>();
+        var produce = new Dictionary<uint, int>();
+        for (var i = _currentQueueIndex; i < QueueItems.Count; i++)
+        {
+            var item = QueueItems[i];
+            if (item.Options.Skipping)
+                continue;
+            var recipe = RecipeManager.GetRecipe(item.RecipeId);
+            if (recipe == null)
+                continue;
+            var made = recipe.Value.ItemResult.RowId;
+            produce[made] = produce.GetValueOrDefault(made) + item.Quantity * (int)recipe.Value.AmountResult;
+            foreach (var (itemId, amount) in RecipeManager.GetIngredients(recipe.Value))
+                need[itemId] = need.GetValueOrDefault(itemId) + amount * item.Quantity;
+        }
+
+        var inventory = InventoryManager.Instance();
+        var keep      = new List<(uint ItemId, int Count)>();
+        foreach (var (itemId, needed) in need)
+        {
+            var fromBags = needed - produce.GetValueOrDefault(itemId);
+            if (fromBags <= 0 || itemId < 20 || inventory == null)
+                continue;
+            var have = inventory->GetInventoryItemCount(itemId, false, false, false) + inventory->GetInventoryItemCount(itemId, true, false, false);
+            if (have > 0)
+                keep.Add((itemId, Math.Min(fromBags, have)));
+        }
+        return keep;
     }
 }

@@ -1,0 +1,6 @@
+<Project>
+  <!-- fork: upstream bans LINQ since 7.5.8.11 (GatherBuddy/BannedSymbols.txt, RS0030 as an error in .editorconfig); the fork's patches use it throughout -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);RS0030</NoWarn>
+  </PropertyGroup>
+</Project>

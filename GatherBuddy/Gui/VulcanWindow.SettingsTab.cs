@@ -86,7 +86,10 @@ public partial class VulcanWindow
         SettingRows.Switch("Enable repair", "Repair your gear between crafts when needed.", config.Enabled, v => config.Enabled = v);
         SettingRows.Slider("Repair threshold", "Repair when the lowest gear condition drops below this percentage.",
             config.RepairThreshold, 0, 99, v => config.RepairThreshold = v);
-        SettingRows.Switch("Prioritize NPC repair", "Use an NPC mender when one is available and you have enough gil; otherwise repair yourself.",
+        SettingRows.Switch("Prioritize NPC repair",
+            config.DarkMatterOnly
+                ? "Ignored while Repair with dark matter only (fork) is on, in the Fork page of GatherBuddy's settings."
+                : "Use an NPC mender when one is available and you have enough gil; otherwise repair yourself.",
             config.PrioritizeNPCRepair, v => config.PrioritizeNPCRepair = v);
 
         if (!config.PrioritizeNPCRepair)
