@@ -274,7 +274,7 @@ public class CraftingMaterialsWindow : M3PanelWindow
         FilterChip(ref flow, "##materials_prefer_vendors", "Prefer vendors", FontAwesomeIcon.Store, ref _matsPreferVendors,
             PreferVendorsTooltip);
         FilterChip(ref flow, "##materials_keep_fulfilled", "Keep fulfilled", FontAwesomeIcon.CheckDouble, ref _matsKeepFulfilled,
-            "Keep fulfilled materials visible even when \"Skip if Already Have Enough\" is enabled on the list.");
+            "Keep fulfilled materials visible even when \"Get Only Missing Precrafts\" is enabled on the list.");
 
         if (showRetainer && _editor != null)
         {
@@ -1193,7 +1193,7 @@ public class CraftingMaterialsWindow : M3PanelWindow
             return false;
         }
 
-        var currentCount = (uint)Math.Max(0, VendorBuyListManager.GetCurrentInventoryAndArmoryCount(entry.ItemId));
+        var currentCount = (uint)Math.Max(0, VendorBuyListManager.HeldCount(entry.ItemId));
         target = new VendorBuyListManager.VendorTargetRequest(entry.ItemId, currentCount + (uint)missingQuantity);
         return true;
     }

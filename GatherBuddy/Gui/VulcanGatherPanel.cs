@@ -137,6 +137,7 @@ public class VulcanGatherPanel
             : $"Status: {auto.AutoStatus}";
         row.NextText(statusText, M3TextStyle.Muted, M3.Space2);
         ImGui.Dummy(new Vector2(0, M3.Space1));
+        Interface.DrawForkGatherPause();
     }
 
     public void DrawRequirementsStrip(IReadOnlyList<IGatherable> items)

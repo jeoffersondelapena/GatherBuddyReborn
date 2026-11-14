@@ -2,6 +2,7 @@ using GatherBuddy.AutoGather.Extensions;
 using GatherBuddy.AutoGather.Helpers;
 using GatherBuddy.Classes;
 using GatherBuddy.Enums;
+using GatherBuddy.Helpers;
 using GatherBuddy.Interfaces;
 using GatherBuddy.Plugin;
 using System;
@@ -159,6 +160,7 @@ public partial class AutoGatherListsManager
         }
 
         list.Enabled = !list.Enabled;
+        PausedByRun.Remove(list);
         Save();
         if (list.Items.Count > 0)
         {
@@ -201,6 +203,7 @@ public partial class AutoGatherListsManager
                 ? GetCustomPresetBaitIds()
                 : null;
             var inventoryCounts = new Dictionary<uint, uint>();
+            var baitSummary = new List<string>();
             var stopwatch = Stopwatch.StartNew();
             foreach (var fish in fishInList)
             {
@@ -222,6 +225,7 @@ public partial class AutoGatherListsManager
                     inventoryCounts[baitId] = baitCount;
                 }
 
+                baitSummary.Add($"{fish.Name[GatherBuddy.Language]} -> {ForkTrace.Named(baitId)} x{baitCount}");
                 if (baitCount > 0 || versatileLureCount > 0)
                 {
                     continue;
@@ -231,6 +235,7 @@ public partial class AutoGatherListsManager
             }
 
             stopwatch.Stop();
+            ForkTrace.Info($"bait check for list '{list.Name}': {(baitSummary.Count == 0 ? "no fish needs bait" : string.Join("; ", baitSummary))}; Versatile Lure x{versatileLureCount}");
             if (stopwatch.ElapsedMilliseconds >= 10)
             {
                 GatherBuddy.Log.Debug($"[Auto-Gather] Validated fishing bait for list '{list.Name}' in {stopwatch.ElapsedMilliseconds} ms ({fishInList.Count} fish, {inventoryCounts.Count} unique bait IDs).");
@@ -520,6 +525,50 @@ public partial class AutoGatherListsManager
         }
     }
 
+    public void SetBuyInsteadOfGathering(AutoGatherList list, bool value)
+    {
+        if (list.BuyInsteadOfGathering == value)
+            return;
+
+        list.BuyInsteadOfGathering = value;
+        Save();
+        if (list.Enabled)
+            SetActiveItems();
+    }
+
+    public void SetBuyInsteadOfWaiting(AutoGatherList list, bool value)
+    {
+        if (list.BuyInsteadOfWaiting == value)
+            return;
+
+        list.BuyInsteadOfWaiting = value;
+        Save();
+        if (list.Enabled)
+            SetActiveItems();
+    }
+
+    public void SetCountHeld(AutoGatherList list, bool value)
+    {
+        if (list.CountHeld == value)
+            return;
+
+        list.CountHeld = value;
+        Save();
+        if (list.Enabled && !list.Fallback && list.Items.Count > 0)
+            SetActiveItems(true);
+    }
+
+    public void SetSkipLoggedItems(AutoGatherList list, bool value)
+    {
+        if (list.SkipLoggedItems == value)
+            return;
+
+        list.SkipLoggedItems = value;
+        Save();
+        if (list.Enabled && !list.Fallback && list.Items.Count > 0)
+            SetActiveItems(true);
+    }
+
     public bool RemoveCompletedItemFromLists(IGatherable item)
         => RemoveCompletedItemsFromLists(item);
 
@@ -554,7 +603,7 @@ public partial class AutoGatherListsManager
                 completed = [];
                 foreach (var (item, quantity) in _activeItems)
                 {
-                    if ((onlyItem == null || item == onlyItem) && item.GetTotalCount(UsesRetainerInventory(item)) >= quantity)
+                    if ((onlyItem == null || item == onlyItem) && !StillNeeded(item, quantity))
                     {
                         completed.Add(item);
                     }

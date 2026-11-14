@@ -1,9 +1,12 @@
 using GatherBuddy.AutoGather.Collectables;
+using GatherBuddy.Crafting;
+using GatherBuddy.ForkLogic;
 using GatherBuddy.Helpers;
 using GatherBuddy.Plugin;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Linq;
 
 namespace GatherBuddy.Vulcan.Vendors;
 
@@ -33,7 +36,8 @@ public sealed partial class VendorBuyListManager : IDisposable
         int PriorityBucket,
         float DistanceSquared,
         uint RouteAetheryteId,
-        int ListIndex);
+        int ListIndex,
+        int TeleportCost);
     private readonly record struct VendorOrderingContext(uint TerritoryId, Vector3 Position, bool HasPosition, uint RouteAetheryteId);
     private enum PurchaseContextResolutionResult
     {
@@ -54,6 +58,14 @@ public sealed partial class VendorBuyListManager : IDisposable
 
     private Guid? _activeEntryId;
     private Guid? _runningListId;
+    private bool     _homeAfterRun;
+    private KeepRules.Run? _keepRun;
+    private bool           _divided;
+    private bool           _retainerPart;
+    private string?        _pausedFor;
+    private bool           _setOut;
+    private bool     _homePending;
+    private DateTime _homePendingSince;
     private bool _isRunning;
     private bool _waitingForShopClose;
     private bool _waitingForCancelledPurchase;
@@ -62,10 +74,29 @@ public sealed partial class VendorBuyListManager : IDisposable
     private DateTime _lastShopCloseBlockerLogTime = DateTime.MinValue;
     private VendorExecutionGroup? _currentExecutionVendor;
     private readonly HashSet<Guid> _skippedEntryIds = [];
+    private readonly Dictionary<Guid, string> _skipNotes = new();
     private readonly HashSet<Guid> _partiallyFulfilledEntryIds = [];
     private VendorPurchaseConstraints? _purchaseConstraints;
     private bool _runHitScripReserveLimit;
     private string _statusText = string.Empty;
+
+    // fork: a crafting run buys on a list kept out of the settings, so it is never saved, shown, or left behind
+    public enum RunPurchaseOutcome
+    {
+        None,
+        Running,
+        Finished,
+        BagsFull,
+        Failed,
+        Stopped,
+    }
+
+    // static: upstream's GetList is static and has to find it; there is one manager
+    private static VendorBuyListDefinition? _runList;
+    private readonly List<string> _runNotBought = new();
+
+    public RunPurchaseOutcome RunPurchase { get; private set; }
+    public string RunPurchaseDetail { get; private set; } = string.Empty;
 
     public VendorBuyListManager()
     {
@@ -92,6 +123,9 @@ public sealed partial class VendorBuyListManager : IDisposable
     public Guid? ActiveEntryId
         => _activeEntryId;
 
+    public string? RunningListName
+        => _isRunning && _runningListId is { } id ? GetList(id)?.Name : null;
+
     public Guid? RunningListId
         => _runningListId;
 
@@ -103,6 +137,20 @@ public sealed partial class VendorBuyListManager : IDisposable
 
     public bool LastRunHitScripReserveLimit { get; private set; }
 
+    internal KeepRules.Run? KeepRun
+        => _keepRun;
+
+    // fork: whether this run started a purchase or walked to a bell; until it has, it ends or pauses where it was started
+    internal bool SetOut
+        => _setOut;
+
+    public bool BuyingPaused
+        => _pausedFor != null;
+
+    // fork: a failure inside the entry loops now pauses instead of ending the run, so the loops stop on either
+    private bool Going
+        => _isRunning && _pausedFor == null;
+
     public void Dispose()
     {
         Stop();
@@ -112,6 +160,22 @@ public sealed partial class VendorBuyListManager : IDisposable
     public void Update()
     {
         EnsureVendorCachesAvailable();
+        if (_homePending)
+            UpdateHomeTrip();
+        if (_retainerPart && _isRunning && !_waitingForShopClose)
+        {
+            var holding = RetainerStage.BuyList.Hold(out var retainerStatus);
+            _setOut |= RetainerStage.BuyList.Moved;
+            if (holding)
+            {
+                _statusText = retainerStatus;
+                return;
+            }
+
+            _retainerPart = false;
+            TryStartNextEntry();
+            return;
+        }
         if (!_waitingForShopClose)
         {
             return;
@@ -150,10 +214,18 @@ public sealed partial class VendorBuyListManager : IDisposable
 
         LastRunHitScripReserveLimit = _runHitScripReserveLimit;
         ResetShopCloseWaitState();
+        GatherBuddy.Log.Error($"[VendorBuyListManager] Timed out leaving the previous vendor interaction. Last blocker: {blocker}");
+        if (_isRunning && _homeAfterRun)
+        {
+            if (_pausedFor == null)
+                PauseRun("it timed out leaving the vendor", closeShop: false);
+            return;
+        }
+
+        NoteRunPurchase(RunPurchaseOutcome.Failed, "it timed out leaving the previous vendor");
         ResetExecutionState();
         _statusText = "Timed out leaving the previous vendor interaction.";
-        GatherBuddy.Log.Error($"[VendorBuyListManager] Timed out leaving the previous vendor interaction. Last blocker: {blocker}");
-        Communicator.PrintError("[GatherBuddyReborn] Timed out leaving the previous vendor interaction.");
+        Communicator.PrintRun("[GatherBuddyReborn] Timed out leaving the previous vendor interaction.");
     }
 
     public static void OpenWindow()
@@ -454,7 +526,7 @@ public sealed partial class VendorBuyListManager : IDisposable
         _statusText = $"Cleared vendor list '{list.Name}'.";
     }
 
-    public StartResult Start(Guid? listId = null, VendorPurchaseConstraints? purchaseConstraints = null)
+    public StartResult Start(Guid? listId = null, VendorPurchaseConstraints? purchaseConstraints = null, bool homeAfterRun = false)
     {
         EnsureListState();
         if (_isRunning)
@@ -462,12 +534,16 @@ public sealed partial class VendorBuyListManager : IDisposable
             return StartResult.AlreadyRunning;
         }
 
+        _homeAfterRun = homeAfterRun;
+        _homePending  = false;
+        _setOut       = false;
         if (!VendorAutomationRequirements.IsAvailable)
         {
             _statusText = VendorAutomationRequirements.UnavailableStatusText;
             return StartResult.AutomationUnavailable;
         }
         _skippedEntryIds.Clear();
+        _skipNotes.Clear();
         _partiallyFulfilledEntryIds.Clear();
         _purchaseConstraints = purchaseConstraints;
         _runHitScripReserveLimit = false;
@@ -485,6 +561,9 @@ public sealed partial class VendorBuyListManager : IDisposable
         {
             _isRunning = true;
             _runningListId = activeList.Id;
+            _keepRun ??= BeginKeep(activeList);
+            Divide(activeList.Name);
+            BeginRetainers(activeList);
             _statusText = $"Leaving the previous vendor interaction for '{activeList.Name}'.";
             return StartResult.WaitingForPreviousInteraction;
         }
@@ -526,10 +605,116 @@ public sealed partial class VendorBuyListManager : IDisposable
 
         _isRunning = true;
         _runningListId = activeList.Id;
+        _keepRun ??= BeginKeep(activeList);
+        Divide(activeList.Name);
+        BeginRetainers(activeList);
         _waitingForCancelledPurchase = false;
         _statusText = $"Starting vendor list '{activeList.Name}'...";
         TryStartNextEntry();
         return StartResult.Started;
+    }
+
+    // what the crafting run buys are materials it will use up, not what its list counts toward, so they get no green mark
+    private KeepRules.Run? BeginKeep(VendorBuyListDefinition list)
+        => ReferenceEquals(list, _runList)
+            ? null
+            : KeepMarks.BeginRun(list.Name, "bought", list.Entries.Where(e => e.Enabled).Select(e => (e.ItemId, (int)Math.Min(e.TargetQuantity, int.MaxValue))));
+
+    // fork: only a run started from its window; a crafting run's own buying and collectable scrip buys never visit a bell
+    private void BeginRetainers(VendorBuyListDefinition list)
+    {
+        RetainerStage.BuyList.Begin(_homeAfterRun && list.RetainerRestock
+            ? list.Entries.Where(e => GetRemainingQuantity(e) > 0)
+                .GroupBy(e => e.ItemId)
+                .ToDictionary(g => g.Key, g => (int)Math.Min(g.Max(e => (long)e.TargetQuantity), int.MaxValue))
+            : new());
+        _retainerPart = RetainerStage.BuyList.Active;
+    }
+
+    // gil shops only: a run never spends seals or scrips on its own
+    public StartResult StartForRun(string name, IReadOnlyList<VendorTargetRequest> targets, out List<uint> noVendor)
+    {
+        noVendor = new List<uint>();
+        if (IsBusy)
+            return StartResult.AlreadyRunning;
+        _setOut = false;
+        if (!VendorShopResolver.IsInitialized)
+        {
+            EnsureVendorCachesAvailable();
+            return StartResult.VendorDataLoading;
+        }
+        if (!VendorNpcLocationCache.IsInitialized)
+        {
+            EnsureVendorCachesAvailable();
+            return StartResult.LocationDataLoading;
+        }
+
+        var list = new VendorBuyListDefinition { Name = name };
+        foreach (var request in targets)
+        {
+            if (!TryResolveDefaultEntry(request.ItemId, out var liveEntry, out var vendor, gilOnly: true)
+             || !TrySetResolvedTarget(list, liveEntry, vendor, request.TargetQuantity))
+                noVendor.Add(request.ItemId);
+        }
+        if (list.Entries.Count == 0)
+            return StartResult.Empty;
+
+        _runList = list;
+        _runNotBought.Clear();
+        RunPurchaseDetail = string.Empty;
+        RunPurchase       = RunPurchaseOutcome.Running;
+        var result = Start(list.Id);
+        if (result is not (StartResult.Started or StartResult.WaitingForPreviousInteraction))
+        {
+            _runList    = null;
+            RunPurchase = RunPurchaseOutcome.None;
+        }
+
+        return result;
+    }
+
+    public static string WhyNoVendor(uint itemId)
+    {
+        var entries  = VendorShopResolver.GilShopEntries.Where(e => e.ItemId == itemId).ToList();
+        var sellers  = entries.SelectMany(e => e.Npcs).Select(n => n.Name).Where(n => n.Length > 0).Distinct().ToList();
+        var quest    = string.Empty;
+        if (sellers.Count > 0 && entries.All(e => e.Npcs.All(n => ShopGates.Locked(n.ShopId, itemId, out quest))))
+            return ForkLogic.PurchaseRules.NoVendor(sellers, ForkLogic.PurchaseRules.NoVendorCause.Quest, quest);
+        var workable = entries.Any(e => e.Npcs.Any(n => VendorPurchaseManager.IsPurchaseSupported(e, n)));
+        return ForkLogic.PurchaseRules.NoVendor(sellers,
+            workable ? ForkLogic.PurchaseRules.NoVendorCause.LeftOut : ForkLogic.PurchaseRules.NoVendorCause.ShopKind);
+    }
+
+    // the run's own Pause or Stop: nothing is reported back, the run already knows
+    public void CancelRunPurchase()
+    {
+        RunPurchase = RunPurchaseOutcome.None;
+        if (_runList != null && _runningListId == _runList.Id)
+            Stop();
+        _runList = null;
+        _runNotBought.Clear();
+    }
+
+    public (RunPurchaseOutcome Outcome, string Detail, List<string> NotBought) TakeRunPurchase()
+    {
+        var taken = (RunPurchase, RunPurchaseDetail, _runNotBought.ToList());
+        RunPurchase       = RunPurchaseOutcome.None;
+        RunPurchaseDetail = string.Empty;
+        _runNotBought.Clear();
+        _runList = null;
+        return taken;
+    }
+
+    private bool RunningRunPurchase
+        => _runList != null && _runningListId == _runList.Id;
+
+    private void NoteRunPurchase(RunPurchaseOutcome outcome, string detail = "")
+    {
+        if (!RunningRunPurchase)
+            return;
+
+        RunPurchase       = outcome;
+        RunPurchaseDetail = detail;
     }
 
     public void Stop()
@@ -565,7 +750,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             return 0;
         }
 
-        var currentCount = (uint)Math.Max(0, GetCurrentInventoryAndArmoryCount(entry.ItemId));
+        var currentCount = (uint)Math.Max(0, HeldCount(entry.ItemId));
         return entry.TargetQuantity > currentCount
             ? entry.TargetQuantity - currentCount
             : 0;
@@ -609,7 +794,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             return false;
         }
 
-        location = VendorNpcLocationCache.TryGetFirstLocation(vendor.NpcId);
+        location = VendorNpcLocationCache.TryGetFirstLocation(vendor.NpcId) ?? WhereItStands(vendor);
         if (location == null)
         {
             var fallbackVendor = VendorPreferenceHelper.ResolvePreferredNpc(resolvedLiveEntry, supportedVendors)
@@ -618,15 +803,30 @@ public sealed partial class VendorBuyListManager : IDisposable
             if (fallbackVendor != null)
             {
                 vendor = fallbackVendor;
-                location = VendorNpcLocationCache.TryGetFirstLocation(vendor.NpcId);
+                location = VendorNpcLocationCache.TryGetFirstLocation(vendor.NpcId) ?? WhereItStands(vendor);
             }
         }
 
         return true;
     }
 
+    // fork: a vendor hired into a house is placed nowhere in the game data, but one in sight can still be walked to
+    private static VendorNpcLocation? WhereItStands(VendorNpc vendor)
+    {
+        if (!LiveNpcs.TryGet(vendor.NpcId, out var position))
+            return null;
+
+        var territory = Dalamud.ClientState.TerritoryType;
+        var map       = Dalamud.GameData.GetExcelSheet<Lumina.Excel.Sheets.TerritoryType>().GetRowOrDefault(territory)?.Map.RowId ?? 0;
+        return new VendorNpcLocation(vendor.NpcId, vendor.Name, territory, map, position, VendorNpcLocationSource.Unknown);
+    }
+
+    public static int HeldCount(uint itemId)
+        => ItemHelper.GetHeldItemCount(itemId);
+
+    // fork: upstream's name, kept for its callers (the automation IPC since 7.5.8.12); the count is the fork's, as in GetRemainingQuantity
     public static int GetCurrentInventoryAndArmoryCount(uint itemId)
-        => ItemHelper.GetInventoryAndArmoryItemCount(itemId);
+        => HeldCount(itemId);
 
     public static int GetPendingEntryCount(VendorBuyListDefinition? list)
     {
@@ -679,13 +879,37 @@ public sealed partial class VendorBuyListManager : IDisposable
         return npcs;
     }
 
+    // a buy run started from its window is a run of its own; collectable scrip purchases happen inside another run
+    private void Divide(string listName)
+    {
+        if (!_homeAfterRun || _divided)
+            return;
+
+        RunChat.Begin(TextRules.KindLabel(TextRules.BuyList, listName));
+        _divided = true;
+    }
+
+    public bool HomeTripPending
+        => _homePending;
+
     private void ResetExecutionState()
     {
+        if (RunPurchase == RunPurchaseOutcome.Running)
+            NoteRunPurchase(RunPurchaseOutcome.Stopped);
+        KeepMarks.EndRun(_keepRun);
+        _keepRun = null;
+        RetainerStage.BuyList.Reset();
+        _retainerPart = false;
+        _pausedFor    = null;
+        if (_divided)
+            RunChat.End();
+        _divided = false;
         _isRunning = false;
         _activeEntryId = null;
         _runningListId = null;
         _currentExecutionVendor = null;
         _skippedEntryIds.Clear();
+        _skipNotes.Clear();
         _partiallyFulfilledEntryIds.Clear();
         _purchaseConstraints = null;
         _runHitScripReserveLimit = false;
@@ -701,6 +925,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             return;
         }
 
+        _skipNotes[entry.Id] = $"{entry.ItemName} ({message.Split(". ")[0].TrimEnd('.')})";
         GatherBuddy.Log.Debug($"[VendorBuyListManager] Skipping {entry.ItemName} for the current vendor-list run: {message}");
         if (announceFailure)
         {
@@ -718,26 +943,187 @@ public sealed partial class VendorBuyListManager : IDisposable
         GatherBuddy.Log.Debug($"[VendorBuyListManager] Deferring the remaining target for {entry.ItemName} until a future vendor-list run after a partial purchase: {message}");
     }
 
+    private static unsafe bool BagsFull()
+    {
+        var inventory = FFXIVClientStructs.FFXIV.Client.Game.InventoryManager.Instance();
+        return inventory != null && inventory->GetEmptySlotsInBag() == 0;
+    }
+
+    // fork: with no free slot every later entry would only time out in turn, and what is already bought must not be sold to make room
+    private void StopForFullInventory()
+    {
+        if (RunningRunPurchase)
+        {
+            NoteRunPurchase(RunPurchaseOutcome.BagsFull);
+            LastRunHitScripReserveLimit = _runHitScripReserveLimit;
+            ResetExecutionState();
+            BeginShopCloseTransition("Stopped: your inventory is full.");
+            return;
+        }
+
+        if (_homeAfterRun)
+        {
+            PauseRun(PurchaseRules.BagsFull);
+            return;
+        }
+
+        Communicator.PrintRun("[GatherBuddy] Buy run stopped: your inventory is full. Run the list again after making room; "
+          + "it only buys what is still missing (fork).");
+        KeepMarks.EndRun(_keepRun);
+        _keepRun = null;
+        LastRunHitScripReserveLimit = _runHitScripReserveLimit;
+        ResetExecutionState();
+        Dalamud.ToastGui.ShowNormal("GatherBuddy: buy run stopped, inventory full");
+        BeginShopCloseTransition("Stopped: your inventory is full.");
+    }
+
+    // fork: a run started from its window pauses like the other runs; collectable scrip buys happen inside another run and still stop
+    private void PauseRun(string why, bool closeShop = true)
+    {
+        _pausedFor              = why;
+        _activeEntryId          = null;
+        _currentExecutionVendor = null;
+        var missing = GetExecutionList() is { } list ? StillMissing(list) : [];
+        Communicator.PrintRun(TextRules.RunStopped(TextRules.BuyList, why));
+        ForkTrace.Info($"buy run paused: {why}; still missing: {(missing.Count == 0 ? "nothing" : string.Join(", ", missing))}");
+        if (missing.Count > 0)
+            ForkChat.List("Still missing:", missing, 12);
+        KeepMarks.MarkPause(_keepRun, []);
+        if (_setOut)
+            PauseHome.Request("buying");
+        else
+            ForkTrace.Info("buy run paused before it went anywhere, so it stays where it was started");
+        Dalamud.ToastGui.ShowNormal($"GatherBuddy: buy run paused, {why}");
+        if (closeShop)
+            BeginShopCloseTransition($"Paused: {why}");
+        else
+            _statusText = $"Paused: {why}";
+    }
+
+    private List<string> StillMissing(VendorBuyListDefinition list)
+        => list.Entries.Where(e => GetRemainingQuantity(e) > 0)
+            .Select(e => _skipNotes.TryGetValue(e.Id, out var note) ? note : $"{e.ItemName} ({GetRemainingQuantity(e)} still missing)")
+            .ToList();
+
+    // what was skipped or cut short is tried again, as pressing Start again would
+    public void Resume()
+    {
+        if (_pausedFor == null || !_isRunning)
+            return;
+
+        ForkTrace.Info("buy run resumed");
+        _pausedFor = null;
+        _skippedEntryIds.Clear();
+        _skipNotes.Clear();
+        _partiallyFulfilledEntryIds.Clear();
+        _statusText = "Resuming the vendor list...";
+        if (!_waitingForShopClose)
+            TryStartNextEntry();
+    }
+
     private void FailCurrentRun(string message)
     {
+        if (_homeAfterRun && GetExecutionList() != null)
+        {
+            PauseRun(message.TrimEnd('.'));
+            return;
+        }
+
+        NoteRunPurchase(RunPurchaseOutcome.Failed, message);
         LastRunHitScripReserveLimit = _runHitScripReserveLimit;
         ResetExecutionState();
         _statusText = message;
+        QueueHomeTrip();
+    }
+
+    // fork: a buy run started from its window ends at home like every other run; collectable scrip buys are mid-run and stay
+    private void QueueHomeTrip()
+    {
+        if (!_homeAfterRun || !GatherBuddy.Config.AutoGatherConfig.GoHomeWhenDone)
+            return;
+
+        if (!_setOut)
+        {
+            ForkTrace.Info("buy run: it never set out, so it stays where it was started");
+            _homeAfterRun = false;
+            return;
+        }
+
+        _homeAfterRun     = false;
+        _homePending      = true;
+        _homePendingSince = DateTime.UtcNow;
+    }
+
+    private void UpdateHomeTrip()
+    {
+        if (_isRunning || _waitingForShopClose)
+            return;
+
+        if (DateTime.UtcNow - _homePendingSince > TimeSpan.FromSeconds(30))
+        {
+            _homePending = false;
+            ForkTrace.Info("go home (after buy run): the vendor window did not close in 30 s, staying put");
+            return;
+        }
+
+        if (VendorInteractionHelper.GetVendorExitBlocker() != null)
+        {
+            if (DateTime.UtcNow - _lastShopCloseAttemptTime >= ShopCloseRetryDelay && VendorInteractionHelper.TryExitVendorInteraction())
+                _lastShopCloseAttemptTime = DateTime.UtcNow;
+            return;
+        }
+
+        if (HomeNavigationHelper.TryStartReturnHome(out var error, "after buy run"))
+            _homePending = false;
+        else if (error != null)
+        {
+            _homePending = false;
+            ForkTrace.Info($"go home (after buy run): {error}");
+        }
     }
 
     private void FinishCurrentRun(VendorBuyListDefinition list)
     {
-        var skippedCount = _skippedEntryIds.Count;
-        var partiallyFulfilledCount = _partiallyFulfilledEntryIds.Count;
+        if (RunningRunPurchase)
+        {
+            _runNotBought.Clear();
+            _runNotBought.AddRange(StillMissing(list));
+            NoteRunPurchase(RunPurchaseOutcome.Finished);
         LastRunHitScripReserveLimit = _runHitScripReserveLimit;
         ResetExecutionState();
+            _statusText = $"Bought what '{list.Name}' needs.";
+            return;
+        }
+
+        if (_homeAfterRun && StillMissing(list) is { Count: > 0 } missing)
+        {
+            PauseRun(PurchaseRules.NotBought(missing.Count));
+            return;
+        }
+
+        var keepRun = _keepRun;
+        _keepRun = null;
+        var skippedCount = _skippedEntryIds.Count;
+        var partiallyFulfilledCount = _partiallyFulfilledEntryIds.Count;
+        var notBought = _skipNotes.Values.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+        LastRunHitScripReserveLimit = _runHitScripReserveLimit;
+        ResetExecutionState();
+        QueueHomeTrip();
         if (skippedCount == 0 && partiallyFulfilledCount == 0)
         {
             _statusText = $"Vendor list '{list.Name}' complete.";
             GatherBuddy.Log.Information($"[VendorBuyListManager] Vendor list '{list.Name}' complete.");
             Communicator.Print($"[GatherBuddyReborn] Vendor list '{list.Name}' complete.");
+            Communicator.PrintRun($"[GatherBuddy] Run finished: all {list.Entries.Count(e => e.Enabled)} item(s) bought (fork).",
+                TextRules.KindLabel(TextRules.BuyList, list.Name), Communicator.Tone.Good);
+            KeepMarks.EndRun(keepRun);
+            Dalamud.ToastGui.ShowNormal("GatherBuddy: buy run finished");
             return;
         }
+        if (notBought.Count > 0)
+            ForkChat.List(TextRules.WithRunLabel($"Run finished: {notBought.Count} item(s) not fully bought:", TextRules.KindLabel(TextRules.BuyList, list.Name)),
+                notBought, 12);
+        Dalamud.ToastGui.ShowNormal($"GatherBuddy: buy run finished, {skippedCount + partiallyFulfilledCount} not fully bought");
         var resultParts = new List<string>();
         if (partiallyFulfilledCount > 0)
         {
@@ -753,6 +1139,7 @@ public sealed partial class VendorBuyListManager : IDisposable
         _statusText = $"Vendor list '{list.Name}' completed with {detail}.";
         GatherBuddy.Log.Warning($"[VendorBuyListManager] Vendor list '{list.Name}' completed with {detail}.");
         Communicator.PrintError($"[GatherBuddyReborn] Vendor list '{list.Name}' completed with {detail}.");
+        KeepMarks.EndRun(keepRun);
     }
 
     private static void EnsureListState()
@@ -778,6 +1165,12 @@ public sealed partial class VendorBuyListManager : IDisposable
 
     public static VendorBuyListDefinition? GetList(Guid listId)
     {
+        // fork: a run may work on a list the config does not hold
+        if (_runList?.Id == listId)
+        {
+            return _runList;
+        }
+
         foreach (var list in GatherBuddy.Config.VendorBuyLists)
         {
             if (list.Id == listId)
@@ -889,7 +1282,7 @@ public sealed partial class VendorBuyListManager : IDisposable
         if (existingEntries.Count == 1)
         {
             var existing = existingEntries[0];
-            existing.TargetQuantity = SaturatingAdd(Math.Max(existing.TargetQuantity, (uint)Math.Max(0, GetCurrentInventoryAndArmoryCount(itemId))), amount);
+            existing.TargetQuantity = SaturatingAdd(Math.Max(existing.TargetQuantity, (uint)Math.Max(0, HeldCount(itemId))), amount);
             existing.Enabled = true;
             if (selectList)
             {
@@ -921,7 +1314,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             return false;
         }
 
-        var targetQuantity = SaturatingAdd((uint)Math.Max(0, GetCurrentInventoryAndArmoryCount(itemId)), amount);
+        var targetQuantity = SaturatingAdd((uint)Math.Max(0, HeldCount(itemId)), amount);
         return TryAddTarget(list, liveEntry, vendor, targetQuantity, selectList, openWindow, announce);
     }
 
@@ -1017,7 +1410,9 @@ public sealed partial class VendorBuyListManager : IDisposable
 
     private static bool TryFindEntry(Guid entryId, out VendorBuyListDefinition? list, out VendorBuyListEntry? entry)
     {
-        foreach (var currentList in GatherBuddy.Config.VendorBuyLists)
+        // fork: the run's own list too, or a skipped entry is never set aside and is retried without end
+        var lists = _runList == null ? GatherBuddy.Config.VendorBuyLists : GatherBuddy.Config.VendorBuyLists.Prepend(_runList);
+        foreach (var currentList in lists)
         {
             var currentEntry = currentList.Entries.Find(item => item.Id == entryId);
             if (currentEntry == null)
@@ -1131,7 +1526,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             _ => [],
         };
 
-    private static bool TryResolveDefaultEntry(uint itemId, out VendorShopEntry entry, out VendorNpc vendor)
+    private static bool TryResolveDefaultEntry(uint itemId, out VendorShopEntry entry, out VendorNpc vendor, bool gilOnly = false)
     {
         entry = null!;
         vendor = null!;
@@ -1141,7 +1536,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             return false;
         }
 
-        var candidates = GetDefaultEntryCandidates(itemId);
+        var candidates = GetDefaultEntryCandidates(itemId).Where(c => !gilOnly || c.ShopType == VendorShopType.GilShop).ToList();
         foreach (var candidate in candidates)
         {
             var supportedVendors = VendorDevExclusions.GetSelectableNpcs(
@@ -1273,7 +1668,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             if (resolutionResult != PurchaseContextResolutionResult.Success)
             {
                 HandleEntryResolutionFailure(entry, errorMessage, resolutionResult);
-                if (!_isRunning)
+                if (!Going)
                 {
                     return null;
                 }
@@ -1284,8 +1679,9 @@ public sealed partial class VendorBuyListManager : IDisposable
             var routeAetheryteId = VendorNavigator.GetPrimaryRouteAetheryteId(location.TerritoryId, location.Position);
             var priorityBucket = GetVendorOrderingPriorityBucket(orderingContext, location, routeAetheryteId);
             var distanceSquared = GetVendorOrderingDistanceSquared(orderingContext, location, priorityBucket);
+            var teleportCost = priorityBucket == 3 ? TeleportCosts.For(routeAetheryteId) ?? int.MaxValue : 0;
             var candidate = new PendingEntrySelection(entry, liveEntry, vendor, location, remainingQuantity, priorityBucket, distanceSquared,
-                routeAetheryteId, index);
+                routeAetheryteId, index, teleportCost);
             if (!bestSelection.HasValue || ComparePendingEntrySelections(candidate, bestSelection.Value) < 0)
             {
                 bestSelection = candidate;
@@ -1361,6 +1757,10 @@ public sealed partial class VendorBuyListManager : IDisposable
             return priorityComparison;
         }
 
+        var costComparison = left.TeleportCost.CompareTo(right.TeleportCost);
+        if (costComparison != 0)
+            return costComparison;
+
         var distanceComparison = left.DistanceSquared.CompareTo(right.DistanceSquared);
         if (distanceComparison != 0)
         {
@@ -1412,6 +1812,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             _purchaseConstraints);
         if (GatherBuddy.VendorPurchaseManager.IsRunning)
         {
+            _setOut = true;
             return true;
         }
 
@@ -1440,7 +1841,7 @@ public sealed partial class VendorBuyListManager : IDisposable
 
     private SameVendorContinuationResult TryContinueWithCurrentVendor(VendorExecutionGroup vendorGroup)
     {
-        if (!_isRunning)
+        if (!Going)
         {
             return SameVendorContinuationResult.NoCompatibleEntry;
         }
@@ -1469,7 +1870,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             if (resolutionResult != PurchaseContextResolutionResult.Success)
             {
                 HandleEntryResolutionFailure(entry, errorMessage, resolutionResult);
-                if (!_isRunning)
+                if (!Going)
                 {
                     return SameVendorContinuationResult.Failed;
                 }
@@ -1494,7 +1895,7 @@ public sealed partial class VendorBuyListManager : IDisposable
 
     private void TryStartNextEntry()
     {
-        if (!_isRunning)
+        if (!_isRunning || _retainerPart || _pausedFor != null)
         {
             return;
         }
@@ -1506,12 +1907,12 @@ public sealed partial class VendorBuyListManager : IDisposable
             return;
         }
 
-        while (_isRunning)
+        while (Going)
         {
             var nextSelection = GetNextPendingEntry(list);
             if (nextSelection == null)
             {
-                if (!_isRunning)
+                if (!Going)
                 {
                     return;
                 }
@@ -1558,7 +1959,7 @@ public sealed partial class VendorBuyListManager : IDisposable
             liveEntry = null!;
             vendor = null!;
             location = null!;
-            errorMessage = $"No vendor location data is available for {resolvedVendor.Name}.";
+            errorMessage = ForkLogic.PurchaseRules.PlaceUnknown(resolvedVendor.Name);
             return PurchaseContextResolutionResult.SkippableFailure;
         }
 
@@ -1660,6 +2061,11 @@ public sealed partial class VendorBuyListManager : IDisposable
             BeginShopCloseTransition("Leaving vendor interaction.");
             break;
             case VendorPurchaseManager.CompletionState.Failed:
+            if (BagsFull())
+            {
+                StopForFullInventory();
+                break;
+            }
             if (_activeEntryId is { } activeEntryId && TryFindEntry(activeEntryId, out _, out var failedEntry) && failedEntry != null)
             {
                 SkipEntryForCurrentRun(failedEntry, $"{result.Message} Skipping it for the current run.", false);

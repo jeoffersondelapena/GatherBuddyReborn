@@ -142,8 +142,8 @@ public partial class VulcanWindow
         DrawListManagerToolbar();
 
         var avail = ImGui.GetContentRegionAvail();
-        var leftWidth = Math.Clamp(avail.X * 0.3f, VulcanUiScaling.Scaled(220f), VulcanUiScaling.Scaled(340f));
-        leftWidth = MathF.Min(leftWidth, MathF.Max(1f, avail.X * 0.6f));
+        // fork: generated list names are long, so the list panel gets more room than upstream's 30% capped at 340
+        var leftWidth = MathF.Max(1f, Math.Min(VulcanUiScaling.Scaled(VulcanUiScaling.ListPanelWidth), avail.X * 0.4f));
 
         using (var left = M3Panel.Begin("##listSelectorPanel", new Vector2(leftWidth, avail.Y), fill: VulcanUiStyle.PanelBackground))
         {
@@ -196,6 +196,19 @@ public partial class VulcanWindow
                 tooltip: "Make a list from the 'Final Items' of a TeamCraft list"))
         {
             OpenTeamCraftImport();
+        }
+
+        // fork
+        var skipped = SkippedRecipes.Count;
+        var retryLabel = $"Retry skipped ({skipped}) (fork)";
+        flow.Next(M3Widgets.ButtonWidth(FontAwesomeIcon.Redo, retryLabel));
+        if (M3Widgets.Button("##crafting_retry_skipped", retryLabel, M3ButtonStyle.Text, FontAwesomeIcon.Redo, enabled: skipped > 0,
+                tooltip: skipped == 0
+                    ? "No recipe is remembered as one the game would not start."
+                    : "Recipes the game would not start, kept out of runs until you press this:\n" + string.Join("\n", SkippedRecipes.Names())))
+        {
+            var forgotten = SkippedRecipes.Clear();
+            Dalamud.Chat.Print($"[GatherBuddy] Forgot {forgotten} skipped recipe(s); the next run tries them again (fork).");
         }
 
         ImGui.Dummy(new Vector2(0f, M3.Space1));

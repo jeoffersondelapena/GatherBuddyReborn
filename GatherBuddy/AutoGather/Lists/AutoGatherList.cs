@@ -33,6 +33,10 @@ public class AutoGatherList
     public bool Enabled { get; set; } = false;
     public bool Fallback { get; set; } = false;
     public bool RemoveCompletedItems { get; set; } = false;
+    public bool   SkipLoggedItems      { get; set; } = false;
+    public bool   CountHeld            { get; set; } = true;
+    public bool   BuyInsteadOfWaiting  { get; set; } = true;
+    public bool   BuyInsteadOfGathering { get; set; } = false;
     internal bool UsesRetainerInventory { get; set; } = true;
     internal bool CreatedByCraftingIpc { get; init; }
 
@@ -55,6 +59,10 @@ public class AutoGatherList
             Enabled = false,
             Fallback = Fallback,
             RemoveCompletedItems = RemoveCompletedItems,
+            SkipLoggedItems      = SkipLoggedItems,
+            CountHeld            = CountHeld,
+            BuyInsteadOfWaiting  = BuyInsteadOfWaiting,
+            BuyInsteadOfGathering = BuyInsteadOfGathering,
             UsesRetainerInventory = UsesRetainerInventory
         };
 
@@ -195,6 +203,10 @@ public class AutoGatherList
         public bool Enabled = list.Enabled;
         public bool Fallback = list.Fallback;
         public bool RemoveCompletedItems = list.RemoveCompletedItems;
+        public bool                   SkipLoggedItems      = list.SkipLoggedItems;
+        public bool?                  CountHeld            = list.CountHeld;
+        public bool?                  BuyInsteadOfWaiting  = list.BuyInsteadOfWaiting;
+        public bool                   BuyInsteadOfGathering = list.BuyInsteadOfGathering;
 
         private static uint[] ToItemIds(ReadOnlyCollection<IGatherable> items)
         {
@@ -292,6 +304,11 @@ public class AutoGatherList
             Enabled = cfg.Enabled,
             Fallback = cfg.Fallback,
             RemoveCompletedItems = cfg.RemoveCompletedItems,
+            SkipLoggedItems      = cfg.SkipLoggedItems,
+            // fork: a list saved without this key (older, shared or upstream) keeps counting what is held
+            CountHeld            = cfg.CountHeld ?? true,
+            BuyInsteadOfWaiting  = cfg.BuyInsteadOfWaiting ?? true,
+            BuyInsteadOfGathering = cfg.BuyInsteadOfGathering,
             items = [with(cfg.ItemIds.Length)],
             quantities = [with(cfg.ItemIds.Length)],
             preferredLocations = [with(cfg.PrefferedLocations.Count)],
