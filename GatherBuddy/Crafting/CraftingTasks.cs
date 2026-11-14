@@ -5,6 +5,8 @@ using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using GatherBuddy.Automation;
+using GatherBuddy.ForkLogic;
+using GatherBuddy.Helpers;
 using Lumina.Excel.Sheets;
 using System;
 
@@ -34,7 +36,10 @@ public static class CraftingTasks
             case CraftingGameInterop.CraftState.WaitAction:
             return TaskResult.Retry;
             case CraftingGameInterop.CraftState.IdleNormal:
-            return TaskResult.Done;
+            // fork: a failed preparation forces IdleNormal while the game still has the crafting log open
+            if (!Dalamud.Conditions[ConditionFlag.Crafting] && !Dalamud.Conditions[ConditionFlag.PreparingToCraft])
+                return TaskResult.Done;
+            goto case CraftingGameInterop.CraftState.IdleBetween;
             case CraftingGameInterop.CraftState.IdleBetween:
             var addon = (AtkUnitBase*)Dalamud.GameGui.GetAddonByName("RecipeNote").Address;
             if (addon != null && addon->IsVisible)
@@ -213,6 +218,36 @@ public static class CraftingTasks
 
         _nextRetry = DateTime.Now.AddMilliseconds(200);
         return TaskResult.Retry;
+    }
+
+    // fork: Repair All covers only the dropdown's current category, so the wanted one is selected first
+    public static unsafe TaskResult TaskShowRepairCategory(RepairRules.Category category)
+    {
+        if (DateTime.Now < _nextRetry)
+            return TaskResult.Retry;
+
+        if (!RepairManager.RepairWindowOpen())
+            return TaskResult.Abort;
+
+        var agent  = (AgentRepair*)AgentModule.Instance()->GetAgentByInternalId(AgentId.Repair);
+        var filter = (AgentRepair.ItemFilter)(int)category;
+        if (agent->Filter != filter)
+        {
+            agent->Filter = filter;
+            agent->ChangeRepairInventory(false);
+            _nextRetry = DateTime.Now.AddMilliseconds(600);
+            return TaskResult.Retry;
+        }
+
+        if (agent->IsAddonRefreshPending)
+        {
+            _nextRetry = DateTime.Now.AddMilliseconds(100);
+            return TaskResult.Retry;
+        }
+
+        ForkTrace.Info($"repair window: showing {RepairRules.Label(category)} ({agent->ShownRepairEntryAmount} item(s))");
+        _nextRetry = DateTime.MinValue;
+        return TaskResult.Done;
     }
 
     public static unsafe TaskResult TaskCloseRepairWindow()

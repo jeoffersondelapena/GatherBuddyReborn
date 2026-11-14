@@ -26,6 +26,7 @@ using System.IO;
 using System.Net.Http;
 using System.Threading.Tasks;
 using SigScannerWrapper = GatherBuddy.SeFunctions.SigScannerWrapper;
+using GatherBuddy.Helpers;
 
 namespace GatherBuddy;
 
@@ -41,7 +42,7 @@ public partial class GatherBuddy : IDalamudPlugin
     public static Configuration Config { get; private set; } = null!;
     public static ConfigStore ConfigStore { get; private set; } = null!;
     public static GameData GameData { get; private set; } = null!;
-    public static Logger Log { get; private set; } = null!;
+    public static ForkLog        Log      { get; private set; } = null!;
     public static ClientLanguage Language { get; private set; } = ClientLanguage.English;
     public static SeTime Time { get; private set; } = null!;
 #if DEBUG
@@ -84,6 +85,7 @@ public partial class GatherBuddy : IDalamudPlugin
     public static RebornUI.HostedPanelWindow? TeamCraftImportWindow { get; private set; }
     public static RebornUI.HostedPanelWindow? VendorTeamCraftImportWindow { get; private set; }
     internal static Gui.NativeItemTooltipBridge? NativeItemTooltipBridge { get; private set; }
+    internal static Gui.KeepMarkTooltip? KeepMarkTooltip { get; private set; }
     public static MarketboardService? MarketboardService { get; private set; }
     public static Vulcan.Vendors.VendorNavigator VendorNavigator { get; private set; } = null!;
     public static Vulcan.Vendors.VendorPurchaseManager VendorPurchaseManager { get; private set; } = null!;
@@ -122,14 +124,14 @@ public partial class GatherBuddy : IDalamudPlugin
         {
             Dalamud.Initialize(pluginInterface);
             Icons.Init(Dalamud.Textures);
-            Log = new Logger(InternalName);
-            Backup.CreateAutomaticBackup(Log, pluginInterface.ConfigDirectory, GatherBuddyBackupFiles());
+            Log = new ForkLog(new Logger(InternalName));
+            Backup.CreateAutomaticBackup(Log.Inner, pluginInterface.ConfigDirectory, GatherBuddyBackupFiles());
             ConfigStore = ConfigStore.Load(pluginInterface.ConfigFile);
             Config = ConfigStore.Config;
             RebornUI.MaterialUI.Initialize(pluginInterface, Config);
             Language = Dalamud.ClientState.ClientLanguage;
             Loc.Update(pluginInterface, Config.UiLanguage);
-            GameData = new GameData(Dalamud.GameData, Log, WorldData.WorldLocationsByNodeId, "fish_overrides.json");
+            GameData = new GameData(Dalamud.GameData, Log.Inner, WorldData.WorldLocationsByNodeId, "fish_overrides.json");
             Time = new SeTime();
 
             WaymarkManager = new WaymarkManager();
@@ -211,6 +213,9 @@ public partial class GatherBuddy : IDalamudPlugin
             TeamCraftImportWindow = Gui.VulcanWindow.CreateTeamCraftImportWindow();
             VendorTeamCraftImportWindow = Gui.VendorBuyListWindow.CreateTeamCraftImportWindow();
             NativeItemTooltipBridge = new Gui.NativeItemTooltipBridge();
+            KeepMarkTooltip = new Gui.KeepMarkTooltip();
+            Helpers.KeepMarks.Start();
+            CraftingGatherBridge.HookLogout();
             WindowSystem.AddWindow(Interface);
             WindowSystem.AddWindow(new GatherWindow(this));
             WindowSystem.AddWindow(new GatherWindowMinimal(this));
@@ -261,6 +266,9 @@ public partial class GatherBuddy : IDalamudPlugin
         NativeItemTooltipBridge?.BeginImGuiFrame();
         try
         {
+            Log.CheckTimer();
+            Gui.KeepMarkFrames.Draw();
+            Gui.GcMissionsButton.Draw();
             _windowAppearance.Update(WindowSystem, Config.WindowOpacities, Config.WindowBlurs, static () => Config.Save());
             WindowSystem.Draw();
             ConfigStore.UiItemActive = global::Dalamud.Bindings.ImGui.ImGui.IsAnyItemActive();
@@ -312,6 +320,8 @@ public partial class GatherBuddy : IDalamudPlugin
     private unsafe void Update(IFramework framework)
     {
         ConfigStore.Update();
+        Helpers.KeepMarks.Update();
+        Helpers.RunChat.Update();
         if (!Dalamud.ClientState.IsLoggedIn || Plugin.Functions.BetweenAreas())
         {
             _lastObjectsLength = -1;
@@ -358,6 +368,9 @@ public partial class GatherBuddy : IDalamudPlugin
         {
             CraftingGameInterop.Update();
             CraftingGatherBridge.Update();
+            AfterRunRepair.Update();
+            Helpers.Sprint.Update();
+            Helpers.PauseHome.Update();
             VendorNavigator.Update();
             VendorPurchaseManager.Update();
             VendorBuyListManager.Update();
@@ -421,12 +434,17 @@ public partial class GatherBuddy : IDalamudPlugin
         FishRecorder?.Dispose();
         ContextMenu?.Dispose();
         UptimeManager?.Dispose();
+        AutoGatherListsManager?.Dispose();
         CollectableManager?.Dispose();
         VendorBuyListManager?.Dispose();
         VendorPurchaseManager?.Dispose();
         NativeItemTooltipBridge?.Dispose();
         Loc.Reset();
         NativeItemTooltipBridge = null;
+        KeepMarkTooltip?.Dispose();
+        KeepMarkTooltip = null;
+        Helpers.KeepMarks.Stop();
+        CraftingGatherBridge.UnhookLogout();
         GcSupplyOverlay?.Dispose();
         GcSupplyOverlay = null;
         NodeMarkerOverlay?.Dispose();
@@ -450,6 +468,8 @@ public partial class GatherBuddy : IDalamudPlugin
             ConfigStore.Dispose();
         }
 
+        // fork: the trace timer would outlive an unloaded plugin
+        Log?.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -459,6 +479,8 @@ public partial class GatherBuddy : IDalamudPlugin
         var list = Directory.Exists(Dalamud.PluginInterface.GetPluginConfigDirectory())
             ? new List<FileInfo>(Dalamud.PluginInterface.ConfigDirectory.EnumerateFiles("*.*"))
             : [];
+        // fork: the per-character trace files are logs, not settings, and they change every session
+        list.RemoveAll(f => f.Name.StartsWith("trace-", StringComparison.Ordinal) && f.Extension == ".log");
         list.Add(Dalamud.PluginInterface.ConfigFile);
         return list;
     }

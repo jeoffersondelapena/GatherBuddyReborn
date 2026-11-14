@@ -53,7 +53,7 @@ internal sealed partial class GatherBuddySettings
                 Number(() => AutoCfg.LandingDistance),
                 Toggle(() => AutoCfg.MoveWhileMounting),
                 Nested(() => AutoCfg.HonkMode, Slider(() => AutoCfg.SoundPlaybackVolume)),
-                Toggle(() => AutoCfg.CheckRetainers),
+                Custom(CheckRetainersSetting, DrawCheckRetainers),
                 Nested(() => AutoCfg.TeleportBetweenZones, Toggle(() => AutoCfg.TeleportToNextNode)),
                 Toggle(() => AutoCfg.GoHomeWhenDone),
                 Toggle(() => AutoCfg.GoHomeWhenIdle),
@@ -94,7 +94,7 @@ internal sealed partial class GatherBuddySettings
 
     private unsafe void RefreshMounts()
     {
-        var current = AutoCfg.AutoGatherMountId;
+        var current = Helpers.CharacterSettings.MountId;
         if (_mounts.Count > 0 && (DateTime.UtcNow - _mountsRefreshed).TotalSeconds < 5 && _mounts.Exists(m => m.Id == current))
         {
             return;
@@ -135,6 +135,9 @@ internal sealed partial class GatherBuddySettings
     private static ConfigSetting<uint> MountSetting
         => field ??= S(() => AutoCfg.AutoGatherMountId);
 
+    private static ConfigSetting<bool> CheckRetainersSetting
+        => field ??= S(() => AutoCfg.CheckRetainers);
+
     private static ConfigSetting<AutoHookPresetMode> AutoHookModeSetting
         => field ??= S(() => AutoCfg.AutoHookPresetMode);
 
@@ -164,33 +167,23 @@ internal sealed partial class GatherBuddySettings
             available ? null : $"{setting.Description} {Loc.T("Requires AutoHook.")}");
     }
 
+    private static void DrawCheckRetainers()
+        => SettingRows.Switch(CheckRetainersSetting,
+            description: $"{CheckRetainersSetting.Description} A gathering run then first takes from your retainers what its lists count (fork).");
+
     private void DrawMountSelector()
     {
         RefreshMounts();
         _mountName ??= i => _mounts[i].Name;
-        SettingRows.Row(MountSetting, (Mounts: _mounts, Name: _mountName), static (ConfigSetting<uint> _,
-            (List<(uint Id, string Name)> Mounts, Func<int, string> Name) state, string label, string? description, bool enabled, ref uint value) =>
+        // fork: the mount is kept per character; the shared setting is what a character without a choice uses
+        var current = Helpers.CharacterSettings.MountId;
+        var index = Math.Max(0, _mounts.FindIndex(m => m.Id == current));
+        if (M3Widgets.RowCombo("Mount (per character, fork)", ref index, _mounts.Count, _mountName,
+                "The mount auto-gather summons. Each character keeps its own choice.", search: true)
+         && index >= 0 && index < _mounts.Count && _mounts[index].Id != current)
         {
-            var mounts = state.Mounts;
-            var index = 0;
-            for (var i = 0; i < mounts.Count; ++i)
-            {
-                if (mounts[i].Id == value)
-                {
-                    index = i;
-                    break;
-                }
-            }
-
-            if (!M3Widgets.RowCombo(label, ref index, mounts.Count, state.Name, description, search: true, enabled: enabled)
-             || index < 0 || index >= mounts.Count)
-            {
-                return false;
-            }
-
-            value = mounts[index].Id;
-            return true;
-        });
+            Helpers.CharacterSettings.MountId = _mounts[index].Id;
+        }
     }
 
     private void DrawManualPresetGenerator()

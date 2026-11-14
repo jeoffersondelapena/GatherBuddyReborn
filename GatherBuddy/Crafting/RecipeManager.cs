@@ -1,4 +1,5 @@
 using Dalamud.Game.Inventory;
+using GatherBuddy.ForkLogic;
 using Lumina.Excel.Sheets;
 using System;
 using System.Collections.Generic;
@@ -49,6 +50,10 @@ public static class RecipeManager
         var recipes = GetRecipesForItem(itemId);
         return recipes.Count > 0 ? recipes[0] : (Recipe?)null;
     }
+
+    // fork: the class that needs a shared material makes it when it can; the table's first recipe may be out of reach
+    public static Recipe? GetRecipeForItem(uint itemId, Recipe parent)
+        => QueueRules.PickRecipe(GetRecipesForItem(itemId), parent.CraftType.RowId, r => r.CraftType.RowId, CraftingGameInterop.CanCraftNow);
 
     public static IReadOnlyList<Recipe> GetRecipesForItem(uint itemId)
     {
@@ -111,7 +116,7 @@ public static class RecipeManager
         foreach (var (itemId, amount) in ingredients)
         {
             var actualAmount = amount * multiplier;
-            var subRecipe = GetRecipeForItem(itemId);
+            var subRecipe = GetRecipeForItem(itemId, recipe);
             if (subRecipe.HasValue)
             {
                 var quantityToCraft = System.Math.Ceiling((double)actualAmount / subRecipe.Value.AmountResult);

@@ -137,7 +137,9 @@ public partial class VulcanWindow
     {
         SettingRows.Switch(RepairEnabledSetting);
         SettingRows.Slider(RepairThresholdSetting);
-        SettingRows.Switch(PrioritizeNpcSetting);
+        SettingRows.Switch(PrioritizeNpcSetting, description: Cfg.VulcanRepairConfig.DarkMatterOnly
+            ? "Ignored while Repair with dark matter only (fork) is on, in the Fork page of GatherBuddy's settings."
+            : null);
 
         using var sub = M3SubGroup.Begin();
         var npcs = RepairNPCHelper.RepairNPCs;

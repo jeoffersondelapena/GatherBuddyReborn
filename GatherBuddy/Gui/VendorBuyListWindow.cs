@@ -10,6 +10,7 @@ using RebornMaterial;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Numerics;
 using ImRaii = Dalamud.Interface.Utility.Raii.ImRaii;
 
@@ -202,7 +203,8 @@ public sealed partial class VendorBuyListWindow : M3PanelWindow
         }
 
         var avail = ImGui.GetContentRegionAvail();
-        var leftWidth = System.Math.Clamp(avail.X * 0.26f, 200f * M3.Scale, 270f * M3.Scale);
+        // fork: generated list names are long, so the list panel gets more room than upstream's 26% capped at 270
+        var leftWidth = MathF.Max(1f, System.Math.Min(VulcanUiScaling.Scaled(VulcanUiScaling.ListPanelWidth), avail.X * 0.4f));
 
         using (var left = M3Panel.Begin("##vendorBuyListLeftPanel", new Vector2(leftWidth, avail.Y), fill: VulcanUiStyle.PanelBackground))
         {
@@ -250,9 +252,30 @@ public sealed partial class VendorBuyListWindow : M3PanelWindow
             return;
         }
 
-        foreach (var list in VendorBuyListManager.GetListsByCreation(false))
-        {
+        DrawListSidebarFolder(manager, activeList, canModifyLists, "");
+    }
+
+    // fork: a list may carry a folder path like the crafting lists; unfiled lists stay at the top
+    private static void DrawListSidebarFolder(VendorBuyListManager manager, VendorBuyListDefinition activeList, bool canModifyLists, string folder)
+    {
+        var prefix = folder.Length == 0 ? "" : folder + "/";
+        foreach (var list in VendorBuyListManager.Lists.Where(l => string.Equals(l.FolderPath ?? "", folder, StringComparison.OrdinalIgnoreCase))
+                     .OrderBy(l => l.Name, StringComparer.OrdinalIgnoreCase))
             DrawListSidebarEntry(manager, list, activeList.Id == list.Id, canModifyLists);
+
+        var children = VendorBuyListManager.Lists
+            .Select(l => l.FolderPath ?? "")
+            .Where(p => p.Length > prefix.Length && p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(p => p[prefix.Length..].Split('/')[0])
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase);
+        foreach (var child in children)
+        {
+            var path = prefix + child;
+            var holdsActive = (activeList.FolderPath ?? "").StartsWith(path, StringComparison.OrdinalIgnoreCase);
+            using var node = M3Tree.Node($"##vendorFolder_{path}", child, false, false, FontAwesomeIcon.Folder, defaultOpen: holdsActive);
+            if (node.Open)
+                DrawListSidebarFolder(manager, activeList, canModifyLists, path);
         }
     }
 
@@ -324,6 +347,56 @@ public sealed partial class VendorBuyListWindow : M3PanelWindow
         ImGui.Dummy(new Vector2(0f, 2f * scale));
     }
 
+    // fork: the same choices a gathering run offers when it pauses
+    private static void DrawPause(VendorBuyListManager manager)
+    {
+        if (manager.BuyingPaused)
+        {
+            ImGui.SameLine();
+            if (M3Widgets.Button("##vendor_resume_buying", "Resume", M3ButtonStyle.Tonal, FontAwesomeIcon.Play,
+                    tooltip: "Buy the rest. Stop ends the run instead (fork)."))
+            {
+                manager.Resume();
+            }
+
+            return;
+        }
+
+        if (!Crafting.RetainerStage.BuyList.Paused)
+        {
+            return;
+        }
+
+        ImGui.SameLine();
+        if (M3Widgets.Button("##vendor_resume_retainers", "Resume", M3ButtonStyle.Tonal, FontAwesomeIcon.Play,
+                tooltip: "Try taking from your retainers again (fork)."))
+        {
+            Crafting.RetainerStage.BuyList.Resume();
+        }
+
+        ImGui.SameLine();
+        if (M3Widgets.Button("##vendor_skip_retainers", ForkLogic.TextRules.SkipRetainers, M3ButtonStyle.Tonal,
+                tooltip: "Go on without what your retainers hold: the run buys the full amounts instead."))
+        {
+            Crafting.RetainerStage.BuyList.Skip();
+        }
+    }
+
+    // fork
+    private static void DrawForkListOptions(VendorBuyListManager manager, VendorBuyListDefinition activeList)
+    {
+        KeepMarkButton.DrawGreen();
+
+        var restock = activeList.RetainerRestock;
+        if (M3Widgets.RowSwitch("Restock from Retainers (fork)##vendor_restock", ref restock,
+                "Before buying, take what this list still lacks from your retainers (by Allagan Tools' record), then buy only the rest. "
+              + "Saved with this list.", !manager.IsBusy))
+        {
+            activeList.RetainerRestock = restock;
+            GatherBuddy.Config.Save();
+        }
+    }
+
     private void DrawActiveListPanel(VendorBuyListManager manager, VendorBuyListDefinition activeList)
     {
         var entries = new List<VendorBuyListEntry>(VendorBuyListManager.Entries);
@@ -342,6 +415,7 @@ public sealed partial class VendorBuyListWindow : M3PanelWindow
         }
 
         DrawRunControls(manager, entries.Count, pending, vendorAutomationAvailable);
+        DrawForkListOptions(manager, activeList);
 
         if (entries.Count == 0)
         {
@@ -422,13 +496,15 @@ public sealed partial class VendorBuyListWindow : M3PanelWindow
             if (M3Widgets.Button("##vendor_start", "Start list", M3ButtonStyle.Filled, FontAwesomeIcon.Play, enabled: canStart, tooltip: tooltip)
              && vendorAutomationAvailable)
             {
-                manager.Start();
+                manager.Start(homeAfterRun: true);
             }
         }
         else if (M3Widgets.Button("##vendor_stop", "Stop", M3ButtonStyle.Danger, FontAwesomeIcon.Stop))
         {
             manager.Stop();
         }
+
+        DrawPause(manager);
 
         ImGui.SameLine();
         if (M3Widgets.HoldButton("##vendor_clear", "Clear list", HoldToConfirmSeconds, M3ButtonStyle.Outlined, FontAwesomeIcon.Eraser,
@@ -605,7 +681,7 @@ public sealed partial class VendorBuyListWindow : M3PanelWindow
             costWidth = MathF.Max(costWidth, iconSize + M3.Space1 + MathF.Ceiling(ImGui.CalcTextSize($"{entry.Cost:N0}").X) + pad);
             var targetCount = entry.TargetQuantity > int.MaxValue ? int.MaxValue : (int)entry.TargetQuantity;
             wantWidth = MathF.Max(wantWidth, M3Widgets.NumberFieldWidth(targetCount.ToString(CultureInfo.InvariantCulture), true));
-            var currentCount = System.Math.Max(0, VendorBuyListManager.GetCurrentInventoryAndArmoryCount(entry.ItemId));
+            var currentCount = System.Math.Max(0, VendorBuyListManager.HeldCount(entry.ItemId));
             currentCounts[i] = currentCount;
             haveWidth = MathF.Max(haveWidth, MathF.Ceiling(ImGui.CalcTextSize($"{currentCount:N0}").X) + pad);
             var remaining = VendorBuyListManager.GetRemainingQuantity(entry);

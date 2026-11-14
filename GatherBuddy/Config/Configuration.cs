@@ -161,6 +161,12 @@ public partial class Configuration : IPluginConfiguration
     public VulcanMateriaConfig VulcanMateriaConfig { get; set; } = new();
     public VulcanRetainerBellConfig VulcanRetainerBellConfig { get; set; } = new();
     [Node("vulcan")]
+    public bool VulcanBuyBeforeGathering { get; set; } = true;
+    [Node("vulcan")]
+    public bool VulcanBuyEverythingSold { get; set; } = false;
+    [Node("general")]
+    public bool SprintWhenWalking { get; set; } = true;
+    [Node("vulcan")]
     [Setting("Action delay", "Delay in milliseconds between crafting actions. 0 is instant, 1000 the most.")]
     [SettingRange(0, 1000, Unit = "ms")]
     public int VulcanExecutionDelayMs { get; set; } = 300;
@@ -719,6 +725,7 @@ public class VulcanRepairConfig
     [RequiresPlugin("vnavmesh", "vnavmesh")]
     [AnyPlugin]
     public bool PrioritizeNPCRepair { get; set; } = true;
+    public bool DarkMatterOnly { get; set; } = true;
 
     [JsonIgnore]
     public RepairNPCData? PreferredRepairNPC { get; set; } = null;
@@ -726,4 +733,7 @@ public class VulcanRepairConfig
     [Setting("Preferred repair NPC", "The mender to travel to when repairs are needed. Current Zone NPCs uses any mender nearby.")]
     [DependsOn(nameof(PrioritizeNPCRepair))]
     public uint PreferredRepairNPCDataId { get; set; } = 0;
+
+    public bool RepairAfterRun { get; set; } = true;
+    public int AfterRunThreshold { get; set; } = 50;
 }
