@@ -53,8 +53,8 @@ public partial class CraftingListEditor
 
         DrawForkOption("Aim for HQ Final Crafts (fork)##hq",
             "A final craft counts as made only when an HQ copy is held, so an NQ copy does not stop the run from crafting an HQ one; each recipe gets one "
-          + "try, then any copy counts, so a recipe this crafter cannot make HQ is not crafted over and over. A final craft with no HQ form, such as a "
-          + "collectable, counts by any copy. Nothing is quick-synthesised, and no precraft or "
+          + "try, then any copy counts, so a recipe this crafter cannot make HQ is not crafted over and over. A final craft with no HQ form is not held to this: "
+          + "with this on or off it counts by any copy, a collectable by any copy a hand-in takes. Nothing is quick-synthesised, and no precraft or "
           + "final craft is bought just because a vendor sells it, since quick synthesis and vendors give NQ: those choices below are greyed while this is on.\n"
           + "Formerly 'And Treat NQ as Missing (fork)' and 'Count Only HQ Final Crafts (fork)'.",
             _list.AimForHq, v =>

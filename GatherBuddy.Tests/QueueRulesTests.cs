@@ -173,6 +173,16 @@ public class QueueRulesTests
     }
 
     [Theory]
+    [InlineData(true, 5000, 500)]
+    [InlineData(true, 0, 1)]
+    [InlineData(true, 9, 1)]
+    [InlineData(true, 999999, short.MaxValue)]
+    [InlineData(false, 5000, 0)]
+    [InlineData(false, 0, 0)]
+    public void A_collectable_is_counted_from_its_first_hand_in_rating_and_any_other_item_never_as_one(bool collectable, int firstTierQuality, int lowest)
+        => Assert.Equal((short)lowest, QueueRules.LowestCountedCollectability(collectable, firstTierQuality));
+
+    [Theory]
     [InlineData(true, true, false, true)]
     [InlineData(true, true, true, false)]
     [InlineData(true, false, false, false)]
