@@ -95,6 +95,13 @@ public static class QueueRules
     public static bool OnlyHqCounts(bool listOption, string triedDay, IEnumerable<uint> tried, uint recipeId, string today)
         => listOption && !(triedDay == today && tried.Contains(recipeId));
 
+    // a collectable, like any item without an HQ form, is counted by whatever copy is held
+    public static bool CanComeOutHq(bool recipeCanHq, bool itemCanBeHq, bool alwaysCollectable)
+        => recipeCanHq && itemCanBeHq && !alwaysCollectable;
+
+    public static bool OnlyHqCounts(bool listOption, bool canComeOutHq, string triedDay, IEnumerable<uint> tried, uint recipeId, string today)
+        => canComeOutHq && OnlyHqCounts(listOption, triedDay, tried, recipeId, today);
+
     // with Get Only Missing Materials off, a material is sourced on top of what the bags held when the run started
     public static Dictionary<uint, int> OnTop(IReadOnlyDictionary<uint, int> needs, IReadOnlyDictionary<uint, int>? heldBefore)
         => needs.ToDictionary(n => n.Key, n => n.Value + Math.Max(0, heldBefore?.GetValueOrDefault(n.Key) ?? 0));

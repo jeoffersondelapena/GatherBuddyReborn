@@ -864,7 +864,7 @@ public class CraftingQueueProcessor
         }
 
         if (recipe != null && _executionPlan != null && GatherBuddy.CraftingListManager.GetListByID(_executionPlan.ListId) is { AimForHq: true } list
-         && list.Recipes.Any(r => r.RecipeId == recipe.Value.RowId))
+         && list.Recipes.Any(r => r.RecipeId == recipe.Value.RowId) && CraftingListDefinition.CanComeOutHq(recipe.Value))
         {
             var hq = HqHeld(recipe.Value.ItemResult.RowId) > _hqBefore;
             _hqOutcomes[recipe.Value.RowId] = hq || _hqOutcomes.GetValueOrDefault(recipe.Value.RowId);

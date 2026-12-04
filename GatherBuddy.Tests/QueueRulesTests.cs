@@ -154,6 +154,34 @@ public class QueueRulesTests
     }
 
     [Fact]
+    public void A_held_collectable_counts_on_a_list_that_aims_for_hq()
+    {
+        var collectable = QueueRules.CanComeOutHq(recipeCanHq: true, itemCanBeHq: false, alwaysCollectable: true);
+        var onlyHq = QueueRules.OnlyHqCounts(true, collectable, "", [], 34467, "2026-12-04");
+        Assert.False(onlyHq);
+        Assert.Equal(20, QueueRules.TakeHeld(nq: 20, hq: 0, requested: 48, onlyHq).Taken);
+    }
+
+    [Fact]
+    public void An_item_with_an_hq_form_still_waits_for_its_try_on_such_a_list()
+    {
+        var ordinary = QueueRules.CanComeOutHq(recipeCanHq: true, itemCanBeHq: true, alwaysCollectable: false);
+        Assert.True(QueueRules.OnlyHqCounts(true, ordinary, "", [], 3831, "2026-12-04"));
+        Assert.Equal(0, QueueRules.TakeHeld(nq: 20, hq: 0, requested: 48, onlyHq: true).Taken);
+        Assert.False(QueueRules.OnlyHqCounts(true, ordinary, "2026-12-04", [3831], 3831, "2026-12-04"));
+        Assert.False(QueueRules.OnlyHqCounts(false, ordinary, "", [], 3831, "2026-12-04"));
+    }
+
+    [Theory]
+    [InlineData(true, true, false, true)]
+    [InlineData(true, true, true, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, false, true, false)]
+    public void Only_a_recipe_and_an_item_that_both_have_an_hq_form_can_come_out_hq(bool recipeCanHq, bool itemCanBeHq, bool alwaysCollectable, bool can)
+        => Assert.Equal(can, QueueRules.CanComeOutHq(recipeCanHq, itemCanBeHq, alwaysCollectable));
+
+    [Fact]
     public void A_recipe_gets_one_try_a_day_before_any_copy_counts_again()
     {
         uint[] tried = [61];
