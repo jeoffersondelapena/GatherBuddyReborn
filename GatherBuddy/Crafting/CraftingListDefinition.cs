@@ -195,7 +195,15 @@ public class CraftingListDefinition
 
     // fork: an NQ copy of a final item counts again once its recipe has had its one try
     public bool OnlyHqCountsFor(uint recipeId)
-        => ForkLogic.QueueRules.OnlyHqCounts(AimForHq, HqTriedDay, HqTried, recipeId, ForkLogic.MissionRules.Day(DateTime.UtcNow));
+        => ForkLogic.QueueRules.OnlyHqCounts(AimForHq, CanComeOutHq(recipeId), HqTriedDay, HqTried, recipeId, ForkLogic.MissionRules.Day(DateTime.UtcNow));
+
+    // a recipe that cannot be looked up keeps the list's rule
+    public static bool CanComeOutHq(uint recipeId)
+        => RecipeManager.GetRecipe(recipeId) is not { } recipe || CanComeOutHq(recipe);
+
+    public static bool CanComeOutHq(Recipe recipe)
+        => ForkLogic.QueueRules.CanComeOutHq(recipeCanHq: recipe.CanHq, itemCanBeHq: recipe.ItemResult.Value.CanBeHq,
+            alwaysCollectable: recipe.ItemResult.Value.AlwaysCollectable);
 
     public IReadOnlyList<uint> TriedToday()
         => HqTriedDay == ForkLogic.MissionRules.Day(DateTime.UtcNow) ? HqTried : [];
