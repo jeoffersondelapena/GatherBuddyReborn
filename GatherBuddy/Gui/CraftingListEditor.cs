@@ -2538,7 +2538,7 @@ public partial class CraftingListEditor
             }
 
             var counts = (
-                (int)inventory->GetInventoryItemCount(itemId, false, false, false),
+                HeldItems.Nq(inventory, itemId),
                 (int)inventory->GetInventoryItemCount(itemId, true, false, false));
             _cachedInventorySplitCounts[itemId] = counts;
             _inventoryRefreshTimes[itemId] = now;

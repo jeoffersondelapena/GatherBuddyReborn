@@ -575,7 +575,7 @@ public static class CraftingListPlanner
                 }
 
                 return (
-                    (int)inventory->GetInventoryItemCount(itemId, false, false, false),
+                    HeldItems.Nq(inventory, itemId),
                     (int)inventory->GetInventoryItemCount(itemId, true, false, false));
             }
             catch
