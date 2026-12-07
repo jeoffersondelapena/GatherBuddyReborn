@@ -147,6 +147,7 @@ public class CraftingQueueProcessor
         _neededMarkedAt = (-1, -1);
         _repairedFrom = -1;
         RepairPause.BeginRun();
+        RunWorkarounds.BeginRun();
         _currentState = QueueState.WaitingForGather;
     }
 
@@ -1152,6 +1153,7 @@ public class CraftingQueueProcessor
         GatherBuddy.Log.Information($"[CraftingQueueProcessor] Queue complete!");
         AnnounceRunEnd();
         RepairPause.ListAtEnd();
+        RunWorkarounds.ListAtEnd();
         if (CraftingGatherBridge.GatheredInstead is { Count: > 0 } gatheredInstead)
             ForkChat.List($"{gatheredInstead.Count} item(s) could not be bought, so the run gathered them instead:", gatheredInstead, 12);
         if (CraftingGatherBridge.BoughtInstead is { Count: > 0 } boughtInstead)
