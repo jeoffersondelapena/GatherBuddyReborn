@@ -1,7 +1,9 @@
 using GatherBuddy.AutoGather.Collectables;
 using GatherBuddy.Automation;
+using GatherBuddy.Helpers;
 using Lumina.Excel.Sheets;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.RegularExpressions;
 
 namespace GatherBuddy.AutoGather
@@ -96,6 +98,8 @@ namespace GatherBuddy.AutoGather
             }
 
             GatherBuddy.Log.Debug($"[AutoCollectable] {itemValue.Name}: collectability {value}, minimum {minimum}, accept={accept}");
+            if (!accept && _plugin.AutoGatherListsManager.ActiveItems.Any(i => i.Item.ItemId == itemId))
+                RunWorkarounds.ReleasedBelowMinimum(ForkTrace.ItemName(itemId), minimum);
             Callback.Fire(&addon->AtkUnitBase, true, accept ? 0 : 1);
             return true;
         }

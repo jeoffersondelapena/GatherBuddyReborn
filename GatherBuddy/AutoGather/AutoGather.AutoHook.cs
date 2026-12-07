@@ -2,6 +2,7 @@ using FFXIVClientStructs.FFXIV.Client.Game.Event;
 using GatherBuddy.AutoGather.Lists;
 using GatherBuddy.AutoHookIntegration;
 using GatherBuddy.Classes;
+using GatherBuddy.Helpers;
 using GatherBuddy.Plugin;
 using Newtonsoft.Json.Linq;
 using System;
@@ -368,6 +369,7 @@ public partial class AutoGather
                 $"[AutoGather] AutoHook did not cast for {target.Fish.Name[GatherBuddy.Language]} after {_autoHookStartRequests} StartFishing request(s). GatherBuddy will cast instead.");
             Communicator.PrintError(
                 "AutoHook is not casting, so GatherBuddy will cast instead. Check that Auto Casts and Cast Line are enabled in your active AutoHook preset and that you have the preset's bait.");
+            RunWorkarounds.CastInsteadOfAutoHook(target.Fish.Name[GatherBuddy.Language]);
         }
 
         _autoHookCastByGbr = true;

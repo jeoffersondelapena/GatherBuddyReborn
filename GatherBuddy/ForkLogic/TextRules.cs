@@ -24,6 +24,19 @@ public static class TextRules
     public const string Gathering = "Gathering";
     public const string BuyList   = "Buy list";
 
+    public static (string Header, List<string> Fish)? AutoHookCastInstead(IEnumerable<string> noted)
+    {
+        var fish = noted.Distinct().ToList();
+        return fish.Count == 0 ? null : ($"AutoHook did not cast for {fish.Count} fish, so GatherBuddy cast instead:", fish);
+    }
+
+    public static (string Header, List<string> Fish)? ReleasedBelowMinimum(IEnumerable<(string Fish, int Minimum)> released)
+    {
+        var catches = released.ToList();
+        var fish    = catches.GroupBy(c => c.Fish).Select(g => $"{g.Key} x{g.Count()} (minimum {g.Max(c => c.Minimum)})").ToList();
+        return fish.Count == 0 ? null : ($"{catches.Count} catch(es) came in below the collectable minimum and were released:", fish);
+    }
+
     // a crafting run that stops short of what it needs pauses; one button per part goes on without the rest
     public const string Retainers     = "Retainers";
     public const string SkipRetainers = "Skip Retainers (fork)";

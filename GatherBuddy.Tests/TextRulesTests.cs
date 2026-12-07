@@ -22,6 +22,32 @@ public class TextRulesTests
     }
 
     [Fact]
+    public void Fish_cast_for_instead_of_AutoHook_are_listed_once_at_the_run_end()
+    {
+        var list = TextRules.AutoHookCastInstead(new[] { "Pipira", "Crayfish", "Pipira" });
+        Assert.NotNull(list);
+        Assert.Equal(new[] { "[GatherBuddy] AutoHook did not cast for 2 fish, so GatherBuddy cast instead (fork):", "    - Pipira", "    - Crayfish" },
+            TextRules.ListLines(list.Value.Header, list.Value.Fish));
+    }
+
+    [Fact]
+    public void A_run_where_AutoHook_cast_every_time_lists_nothing()
+        => Assert.Null(TextRules.AutoHookCastInstead(Array.Empty<string>()));
+
+    [Fact]
+    public void Catches_released_below_the_collectable_minimum_are_counted_per_fish()
+    {
+        var list = TextRules.ReleasedBelowMinimum(new[] { ("Pipira", 250), ("Crayfish", 400), ("Pipira", 250) });
+        Assert.NotNull(list);
+        Assert.Equal(new[] { "[GatherBuddy] 3 catch(es) came in below the collectable minimum and were released (fork):", "    - Pipira x2 (minimum 250)", "    - Crayfish x1 (minimum 400)" },
+            TextRules.ListLines(list.Value.Header, list.Value.Fish));
+    }
+
+    [Fact]
+    public void A_run_that_kept_every_collectable_lists_no_release()
+        => Assert.Null(TextRules.ReleasedBelowMinimum(Array.Empty<(string, int)>()));
+
+    [Fact]
     public void Names_are_summed_up_after_the_first_few()
     {
         Assert.Equal("a, b", TextRules.Brief(new[] { "a", "b" }));
