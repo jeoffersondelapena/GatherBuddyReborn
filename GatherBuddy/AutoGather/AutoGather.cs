@@ -510,6 +510,7 @@ namespace GatherBuddy.AutoGather
                 if (!Crafting.CraftingGatherBridge.IsQueueMode)
                 {
                     RepairPause.BeginRun();
+                    RunWorkarounds.BeginRun();
                     RunChat.Begin(TextRules.KindLabel(TextRules.Gathering, RunLabel.GatherLists()));
                     _keepRun = KeepMarks.BeginRun(RunLabel.GatherLists(), "gathered",
                         _plugin.AutoGatherListsManager.ActiveItems.Select(i => (i.Item.ItemId, (int)Math.Min(i.Quantity, int.MaxValue))));
@@ -2699,6 +2700,7 @@ namespace GatherBuddy.AutoGather
             {
                 AnnounceGatheringEnd(reason);
                 RepairPause.ListAtEnd();
+                RunWorkarounds.ListAtEnd();
             }
             AbortAutoGather(status, reason);
         }
