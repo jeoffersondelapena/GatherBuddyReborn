@@ -2335,8 +2335,7 @@ namespace GatherBuddy.AutoGather
 
             if (_diademPathIndex < 0)
             {
-                Enabled = false;
-                AutoStatus = "No available Diadem nodes on the route";
+                AbortAutoGather("No available Diadem nodes on the route");
                 return true;
             }
 
@@ -2709,17 +2708,41 @@ namespace GatherBuddy.AutoGather
 
             TaskManager.Enqueue(() =>
             {
-                if (GenericHelpers.TryGetAddonByName("SelectYesno", out var yesnoAddon) && yesnoAddon->IsReady)
-                {
-                    var yesNo = new AddonMaster.SelectYesno((nint)yesnoAddon);
-                    yesNo.Yes();
-                    return;
-                }
-            });
+                if (!GenericHelpers.TryGetAddonByName<AddonSelectYesno>("SelectYesno", out var yesno) || !yesno->AtkUnitBase.IsReady
+                 || yesno->YesButton == null || !yesno->YesButton->IsEnabled)
+                    return false;
+                new AddonMaster.SelectYesno((nint)yesno).Yes();
+                return true;
+            }, "Confirm leaving the Diadem");
 
             TaskManager.DelayNext(500);
             TaskManager.Enqueue(() => !GenericHelpers.TryGetAddonByName("SelectYesno", out _), "Wait for SelectYesno to close");
             TaskManager.Enqueue(() => GenericHelpers.IsScreenReady());
+        }
+
+        // fork: a stop made inside only leaves, and the run would queue back in
+        private void LeaveTheDiademThen(System.Action stop)
+        {
+            StopNavigation();
+            CloseGatheringAddons();
+            AutoStatus = "Leaving the Diadem...";
+            LeaveTheDiadem();
+            TaskManager.Enqueue(() => !Diadem.IsInside && GenericHelpers.IsScreenReady(), 60000, "Wait to be out of the Diadem");
+            TaskManager.Enqueue(() =>
+            {
+                if (!Diadem.IsInside)
+                {
+                    stop();
+                    return;
+                }
+
+                const string why = "it could not leave the Diadem";
+                AutoStatus = "Could not leave the Diadem";
+                if (!CraftingGatherBridge.IsQueueMode)
+                    GatherPause.Start(why, StillMissing());
+                else if (!CraftingGatherBridge.PauseRunForGatheringStop(why))
+                    Enabled = false;
+            });
         }
 
         // upstream stops here without a reason when only items above the gatherer's level are left; the gather window sizes to its status, so that stays short
@@ -2739,6 +2762,12 @@ namespace GatherBuddy.AutoGather
 
         private void EndGathering()
         {
+            if (Diadem.IsInside)
+            {
+                LeaveTheDiademThen(EndGathering);
+                return;
+            }
+
             var (reason, status) = OutOfReachReason();
             if (!CraftingGatherBridge.IsQueueMode)
             {
@@ -2772,7 +2801,7 @@ namespace GatherBuddy.AutoGather
 
             if (Diadem.IsInside)
             {
-                LeaveTheDiadem();
+                LeaveTheDiademThen(() => AbortAutoGather(status, detail));
                 return;
             }
 
