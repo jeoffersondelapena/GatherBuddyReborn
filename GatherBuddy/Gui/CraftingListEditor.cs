@@ -717,9 +717,12 @@ public partial class CraftingListEditor
         }
 
         var gatherRunning = GatherBuddy.AutoGather?.Enabled == true;
+        var inRun = CraftingGatherBridge.IsQueueActive;
         if (M3Widgets.Button("##queue_start_gather", gatherRunning ? "Stop Gather" : "Start Gather",
-                gatherRunning ? M3ButtonStyle.Danger : M3ButtonStyle.Tonal, gatherRunning ? FontAwesomeIcon.Stop : FontAwesomeIcon.Leaf, width,
-                tooltip: "Gather the materials for this list without crafting."))
+                gatherRunning ? M3ButtonStyle.Danger : M3ButtonStyle.Tonal, gatherRunning ? FontAwesomeIcon.Stop : FontAwesomeIcon.Leaf, width, !inRun,
+                tooltip: inRun
+                    ? "A crafting run is going and gathers for itself; Stop in the Craft Status window ends it (fork)."
+                    : "Gather the materials for this list without crafting."))
         {
             if (gatherRunning)
             {

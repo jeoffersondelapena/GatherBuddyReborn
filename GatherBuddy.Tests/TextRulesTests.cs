@@ -189,7 +189,7 @@ public class TextRulesTests
           + "or press Skip Buying (fork) in the Auto-Gather page to gather them instead (fork).",
             TextRules.StoppedShort(TextRules.BuyList, "1 item(s) could not be bought", TextRules.Gathering));
         Assert.Equal("[GatherBuddy] This gathering run stopped: Inventory is full. Fix the cause and press Resume in the Auto-Gather page to gather "
-          + "the rest, or switch Auto-Gather off there to end the run (fork).", TextRules.RunStopped(TextRules.Gathering, "Inventory is full"));
+          + "the rest, or press Pause Auto-Gather there to end the run (fork).", TextRules.RunStopped(TextRules.Gathering, "Inventory is full"));
         Assert.Equal("[GatherBuddy] This buy run stopped: your bags are full. Fix the cause and press Resume in the Vendor Buy List window to buy "
           + "the rest, or press Stop there to end the run (fork).", TextRules.RunStopped(TextRules.BuyList, "your bags are full"));
         Assert.Contains(TextRules.SkipRetainers, TextRules.StoppedShortReason(TextRules.Retainers, "x"));

@@ -24,7 +24,6 @@ using System.Threading.Tasks;
 using GameObjectStruct = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using MapType = FFXIVClientStructs.FFXIV.Client.UI.Agent.MapType;
 using PlayerState = FFXIVClientStructs.FFXIV.Client.Game.UI.PlayerState;
-using System.Linq;
 
 namespace GatherBuddy.Vulcan.Vendors;
 
