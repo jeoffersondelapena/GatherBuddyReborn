@@ -9,7 +9,6 @@ using GatherBuddy.Plugin;
 using Lumina.Excel.Sheets;
 using System;
 using System.Collections.Generic;
-using System.Linq;
 
 namespace GatherBuddy.Crafting;
 

@@ -38,7 +38,6 @@ using Fish = GatherBuddy.Classes.Fish;
 using GatheringType = GatherBuddy.Enums.GatheringType;
 using NodeType = GatherBuddy.Enums.NodeType;
 using ObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
-using System.Linq;
 
 namespace GatherBuddy.AutoGather
 {

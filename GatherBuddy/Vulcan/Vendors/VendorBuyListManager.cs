@@ -6,7 +6,6 @@ using GatherBuddy.Plugin;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
-using System.Linq;
 
 namespace GatherBuddy.Vulcan.Vendors;
 

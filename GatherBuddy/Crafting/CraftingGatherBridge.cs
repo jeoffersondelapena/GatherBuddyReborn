@@ -79,6 +79,12 @@ public static class CraftingGatherBridge
 
     private static void OnLogout(int type, int code)
     {
+        if (IsGatherOnlySessionActive)
+        {
+            ForkTrace.Info("gather-only session ended by the logout");
+            DisableGatherOnly();
+        }
+
         if (!_isQueueMode)
             return;
 
@@ -337,6 +343,7 @@ public static class CraftingGatherBridge
                 {
                     l.Enabled = false;
                     _disabledGatherListsForGatherOnly.Add(l);
+                    _plugin.AutoGatherListsManager.PausedByRun.Add(l);
                     GatherBuddy.Log.Debug($"[CraftingGatherBridge] Disabled gather list '{l.Name}' for gather-only session");
                 }
             }
@@ -398,6 +405,7 @@ public static class CraftingGatherBridge
 
         foreach (var list in _disabledGatherListsForGatherOnly)
         {
+            _plugin.AutoGatherListsManager.PausedByRun.Remove(list);
             if (!ListsContain(list))
             {
                 continue;

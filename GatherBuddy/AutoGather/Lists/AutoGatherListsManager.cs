@@ -4,7 +4,6 @@ using GatherBuddy.Classes;
 using GatherBuddy.AutoGather.Extensions;
 using GatherBuddy.ForkLogic;
 using FFXIVClientStructs.FFXIV.Client.Game;
-using System.Linq;
 using GatherBuddy.Interfaces;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
