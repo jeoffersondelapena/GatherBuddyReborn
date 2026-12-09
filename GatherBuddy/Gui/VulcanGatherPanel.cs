@@ -109,7 +109,7 @@ public class VulcanGatherPanel
         row.Place(M3Widgets.ButtonHeight);
         if (M3Widgets.Button("##vgAgToggle", label,
                 agOn ? M3ButtonStyle.Tonal : M3ButtonStyle.Filled, agOn ? FontAwesomeIcon.Pause : FontAwesomeIcon.Play,
-                tooltip: agOn ? "Pauses gathering. Your list stays as it is." : null))
+                tooltip: agOn ? "Stops gathering. Your list stays as it is; a run in progress ends, and Start Auto-Gather begins a new one (fork)." : null))
         {
             if (agOn)
             {

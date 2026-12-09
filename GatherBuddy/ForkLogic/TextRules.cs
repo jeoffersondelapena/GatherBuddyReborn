@@ -106,7 +106,7 @@ public static class TextRules
     // a whole gathering or buy run pausing, where nothing comes after to skip to
     public static string RunStopped(string run, string? why)
         => $"[GatherBuddy] This {RunName(run)} run stopped: {Why(why)}. Fix the cause and press Resume in the {RunWindow(run)} to "
-         + $"{Verb(run)} the rest, or {(run == Gathering ? "switch Auto-Gather off" : "press Stop")} there to end the run (fork).";
+         + $"{Verb(run)} the rest, or {(run == Gathering ? "press Pause Auto-Gather" : "press Stop")} there to end the run (fork).";
 
     private static string Verb(string run)
         => run switch

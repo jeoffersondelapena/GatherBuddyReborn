@@ -19,7 +19,6 @@ using System.Collections.ObjectModel;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using EnhancedCurrentWeather = GatherBuddy.SeFunctions.EnhancedCurrentWeather;
-using System.Linq;
 namespace GatherBuddy.AutoGather.Lists
 {
     internal sealed class ActiveItemList : IEnumerable<GatherTarget>, IDisposable

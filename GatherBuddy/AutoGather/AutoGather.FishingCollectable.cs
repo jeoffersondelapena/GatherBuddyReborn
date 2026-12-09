@@ -3,7 +3,6 @@ using GatherBuddy.Automation;
 using GatherBuddy.Helpers;
 using Lumina.Excel.Sheets;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text.RegularExpressions;
 
 namespace GatherBuddy.AutoGather
