@@ -656,6 +656,7 @@ public class VendorNavigator
     private string? _pendingAethernetName;
     private bool _pendingAethernetNeedsSourceApproach;
     private (string? Hop, uint Zone, DateTime Since) _noShard;
+    private int _directHopFailures;
     private bool _pendingHousingEntry;
     private bool _pendingFirmamentEntry;
     private string? _pendingHousingShardTeleportName;
@@ -809,6 +810,7 @@ public class VendorNavigator
         _pendingAethernetName = null;
         _pendingAethernetNeedsSourceApproach = false;
         _noShard = default;
+        _directHopFailures = 0;
         _pendingHousingEntry = false;
         _pendingFirmamentEntry = false;
         _pendingHousingShardTeleportName = null;
@@ -1001,11 +1003,13 @@ public class VendorNavigator
         LogLongTeleportWaitIfNeeded();
         if (Dalamud.Conditions[ConditionFlag.BetweenAreas] || Dalamud.Conditions[ConditionFlag.BetweenAreas51])
         {
+            _noShard = default;
             return;
         }
 
         if (!GenericHelpers.IsScreenReady())
         {
+            _noShard = default;
             LogHousingEntryStatus("[VendorNavigator] Waiting for screen ready before continuing teleport/aethernet travel");
             return;
         }
@@ -1045,9 +1049,15 @@ public class VendorNavigator
                 _pendingAethernetName = null;
                 _pendingAethernetNeedsSourceApproach = false;
                 _pendingAethernetParentTerritoryId = 0;
+                _directHopFailures = 0;
                 _stateStartTime = DateTime.UtcNow;
                 _teleportWaitStartTime = _stateStartTime;
                 _lastTeleportWaitDiagnosticsLogTime = DateTime.MinValue;
+            }
+            else if (TripRules.GivesUpDirectHop(++_directHopFailures))
+            {
+                GatherBuddy.Log.Error($"[VendorNavigator] Lifestream did not take the aethernet to '{_pendingAethernetName}' after {_directHopFailures} tries");
+                _state = State.Failed;
             }
             else
             {
@@ -1295,6 +1305,7 @@ public class VendorNavigator
                 default:
                     GatherBuddy.Log.Debug($"[VendorNavigator] No aethernet shard in view for the aethernet to '{_pendingAethernetName}'; asking Lifestream for it directly");
                     _noShard                             = default;
+                    _directHopFailures                   = 0;
                     _pendingAethernetNeedsSourceApproach = false;
                     return false;
             }
