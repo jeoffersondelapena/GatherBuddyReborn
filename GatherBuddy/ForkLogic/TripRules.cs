@@ -31,6 +31,15 @@ public static class TripRules
     public static bool WalkInstead(float walk, float? toShard, float shardToTarget, float hopCost)
         => toShard is not { } shard || walk <= shard + shardToTarget + hopCost;
 
+    public const double NoShardGraceSeconds = 8;
+
+    public enum NoShardStep { Wait, Walk, AskLifestream }
+
+    public static NoShardStep WhenNoShard(double secondsWithoutShard, bool targetInThisZone)
+        => secondsWithoutShard < NoShardGraceSeconds ? NoShardStep.Wait
+         : targetInThisZone ? NoShardStep.Walk
+         : NoShardStep.AskLifestream;
+
     public const uint InnRoom         = 2;
     public const uint HousingInterior = 14;
 

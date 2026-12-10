@@ -655,6 +655,7 @@ public class VendorNavigator
     private bool _teleportAttempted;
     private string? _pendingAethernetName;
     private bool _pendingAethernetNeedsSourceApproach;
+    private (string? Hop, uint Zone, DateTime Since) _noShard;
     private bool _pendingHousingEntry;
     private bool _pendingFirmamentEntry;
     private string? _pendingHousingShardTeleportName;
@@ -807,6 +808,7 @@ public class VendorNavigator
         _target = null;
         _pendingAethernetName = null;
         _pendingAethernetNeedsSourceApproach = false;
+        _noShard = default;
         _pendingHousingEntry = false;
         _pendingFirmamentEntry = false;
         _pendingHousingShardTeleportName = null;
@@ -1279,10 +1281,26 @@ public class VendorNavigator
 
         if (!TryGetNearestAethernetSource(out var sourceAetheryte, out var sourceHorizontalDistance, out var sourceDistance) || sourceAetheryte == null)
         {
-            GatherBuddy.Log.Debug($"[VendorNavigator] No aethernet shard in view for the aethernet to '{_pendingAethernetName}'; going on without it");
-            DropAethernetHop();
-            return true;
+            var zone = (uint)Dalamud.ClientState.TerritoryType;
+            if (_noShard.Hop != _pendingAethernetName || _noShard.Zone != zone)
+                _noShard = (_pendingAethernetName, zone, DateTime.UtcNow);
+            switch (TripRules.WhenNoShard((DateTime.UtcNow - _noShard.Since).TotalSeconds, IsEquivalentTerritory(zone, _target!.TerritoryId)))
+            {
+                case TripRules.NoShardStep.Wait:
+                    return true;
+                case TripRules.NoShardStep.Walk:
+                    GatherBuddy.Log.Debug($"[VendorNavigator] No aethernet shard in view for the aethernet to '{_pendingAethernetName}'; going on without it");
+                    DropAethernetHop();
+                    return true;
+                default:
+                    GatherBuddy.Log.Debug($"[VendorNavigator] No aethernet shard in view for the aethernet to '{_pendingAethernetName}'; asking Lifestream for it directly");
+                    _noShard                             = default;
+                    _pendingAethernetNeedsSourceApproach = false;
+                    return false;
+            }
         }
+
+        _noShard = default;
 
         var interactionDistance = GetAethernetSourceInteractionDistance(sourceAetheryte);
         var horizontalInteractionDistance = GetAethernetSourceHorizontalInteractionDistance(sourceAetheryte);
@@ -1394,6 +1412,7 @@ public class VendorNavigator
     // fork: within the target's zone the rest is a walk; from elsewhere the trip planner runs again and, with no shard in view, teleports
     private void DropAethernetHop()
     {
+        _noShard                             = default;
         _pendingAethernetName                = null;
         _pendingAethernetNeedsSourceApproach = false;
         _pendingAethernetParentTerritoryId   = 0;
