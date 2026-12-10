@@ -1360,9 +1360,15 @@ public class VendorNavigator
             _pendingAethernetName = null;
             _pendingAethernetNeedsSourceApproach = false;
             _pendingAethernetParentTerritoryId = 0;
+            _directHopFailures = 0;
             _stateStartTime = DateTime.UtcNow;
             _teleportWaitStartTime = _stateStartTime;
             _lastTeleportWaitDiagnosticsLogTime = DateTime.MinValue;
+        }
+        else if (TripRules.GivesUpDirectHop(++_directHopFailures))
+        {
+            GatherBuddy.Log.Error($"[VendorNavigator] Lifestream did not take the aethernet to '{_pendingAethernetName}' from '{sourceAetheryte.Name.TextValue}' after {_directHopFailures} tries");
+            _state = State.Failed;
         }
         else
         {
