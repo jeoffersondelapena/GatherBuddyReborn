@@ -33,6 +33,15 @@ public class TripRulesTests
     }
 
     [Fact]
+    public void A_hop_Lifestream_keeps_refusing_ends_the_trip_as_failed()
+    {
+        Assert.False(TripRules.GivesUpDirectHop(0));
+        Assert.False(TripRules.GivesUpDirectHop(TripRules.DirectHopTries - 1));
+        Assert.True(TripRules.GivesUpDirectHop(TripRules.DirectHopTries));
+        Assert.InRange(TripRules.DirectHopTries, 5, 60);
+    }
+
+    [Fact]
     public void On_foot_near_a_vendor_the_run_walks_instead_of_mounting_for_a_landing_point()
     {
         Assert.True(TripRules.WalksToVendor(true, 24.7f));

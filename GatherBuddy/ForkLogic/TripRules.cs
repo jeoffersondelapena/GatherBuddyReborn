@@ -40,6 +40,11 @@ public static class TripRules
          : targetInThisZone ? NoShardStep.Walk
          : NoShardStep.AskLifestream;
 
+    public const int DirectHopTries = 20;
+
+    public static bool GivesUpDirectHop(int failedTries)
+        => failedTries >= DirectHopTries;
+
     public const uint InnRoom         = 2;
     public const uint HousingInterior = 14;
 
