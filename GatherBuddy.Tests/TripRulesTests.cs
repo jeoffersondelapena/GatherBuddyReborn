@@ -22,6 +22,17 @@ public class TripRulesTests
     }
 
     [Fact]
+    public void After_a_landing_the_shard_gets_time_to_load_before_the_hop_is_given_up()
+    {
+        Assert.Equal(TripRules.NoShardStep.Wait, TripRules.WhenNoShard(0, targetInThisZone: false));
+        Assert.Equal(TripRules.NoShardStep.Wait, TripRules.WhenNoShard(TripRules.NoShardGraceSeconds - 0.1, targetInThisZone: true));
+        Assert.Equal(TripRules.NoShardStep.Walk, TripRules.WhenNoShard(TripRules.NoShardGraceSeconds, targetInThisZone: true));
+        Assert.Equal(TripRules.NoShardStep.AskLifestream, TripRules.WhenNoShard(TripRules.NoShardGraceSeconds, targetInThisZone: false));
+        Assert.Equal(TripRules.NoShardStep.AskLifestream, TripRules.WhenNoShard(600, targetInThisZone: false));
+        Assert.InRange(TripRules.NoShardGraceSeconds, 3, 15);
+    }
+
+    [Fact]
     public void On_foot_near_a_vendor_the_run_walks_instead_of_mounting_for_a_landing_point()
     {
         Assert.True(TripRules.WalksToVendor(true, 24.7f));
