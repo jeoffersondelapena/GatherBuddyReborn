@@ -55,8 +55,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download --repo FFXIV-CombatReborn/GatherBuddyReborn --pattern GatherbuddyReborn.zip -D "$RUNNER_TEMP/upstream"
-          unzip -o -j "$RUNNER_TEMP/upstream/GatherbuddyReborn.zip" raphael-cli.exe -d GatherBuddy/bin/Release
+          gh release download --repo FFXIV-CombatReborn/GatherBuddyReborn --pattern latest.zip --pattern GatherbuddyReborn.zip -D "$RUNNER_TEMP/upstream"
+          for zip in "$RUNNER_TEMP"/upstream/*.zip; do
+            unzip -o -j "$zip" '*raphael-cli.exe' -d GatherBuddy/bin/Release || true
+          done
+          test -f GatherBuddy/bin/Release/raphael-cli.exe
       - name: Describe the build
         run: |
           cd GatherBuddy/bin/Release
