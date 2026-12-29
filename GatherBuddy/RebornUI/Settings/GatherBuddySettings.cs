@@ -47,6 +47,7 @@ internal sealed partial class GatherBuddySettings
         {
             AutoGatherPageId => (AutoGatherLabel, AutoGatherDescription),
             GatheringPageId => (GatheringLabel, GatheringDescription),
+            ForkPageId => (ForkLabel, ForkDescription),
             _ => (InterfaceLabel, InterfaceDescription),
         };
 

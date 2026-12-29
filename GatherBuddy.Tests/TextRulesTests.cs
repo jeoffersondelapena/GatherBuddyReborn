@@ -6,6 +6,19 @@ public class TextRulesTests
     private const string Source = "GatherBuddyReborn crafting";
 
     [Fact]
+    public void A_policy_reset_says_what_changed_what_is_gone_and_what_was_not_taken()
+    {
+        Assert.Equal("Settings already match the policy (25 checked).", TextRules.PolicyReset(25, [], [], []));
+        Assert.Equal("Settings reset to the policy: 2 changed (AutoGatherConfig.DoRepair, MinerSetName).",
+            TextRules.PolicyReset(25, ["AutoGatherConfig.DoRepair", "MinerSetName"], [], []));
+        Assert.Equal("Settings reset to the policy: 1 changed (MinerSetName). Not found in this version: Gone.Option. "
+          + "Not applied, since the setting does not take the value: VulcanRepairConfig.AfterRunThreshold.",
+            TextRules.PolicyReset(25, ["MinerSetName"], ["Gone.Option"], ["VulcanRepairConfig.AfterRunThreshold"]));
+        Assert.Equal("Settings already match the policy (3 checked). Not applied, since the setting does not take the value: A, B.",
+            TextRules.PolicyReset(3, [], [], ["A", "B"]));
+    }
+
+    [Fact]
     public void A_list_goes_to_chat_one_item_per_line()
     {
         Assert.Equal(

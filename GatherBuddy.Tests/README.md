@@ -27,6 +27,9 @@ What is covered:
   HQ and collectable ids, each run's own count on a shared item, a run marking again or ending changing only its own
   marks, marks shrinking with what leaves the bags (oldest run first), what a run made, and the tooltip and chat wording.
 - `SafeFile`: a file shared by two game windows is swapped in whole, never read half-written.
+- `SettingNodes`: each setting the fork adds still has its node in upstream's settings schema, read from
+  `GatherBuddy/Config/Configuration.cs` as text. Without a node the plugin does not load, and the node is where the
+  settings checker looks for the value in the settings file.
 
 What is not covered: anything that needs the game (reading levels, the logs, inventory, driving the crafting window).
 That is still checked by running it, and by the fork's per-character trace file.

@@ -9,14 +9,17 @@ internal sealed partial class GatherBuddySettings
 {
     public const string ForkPageId = "settings_fork";
 
+    private const string ForkLabel = "Fork settings";
+    private const string ForkDescription = "Runs, repairs and buttons the fork adds";
+
     private static M3SettingsPage BuildForkPage()
-        => new(ForkPageId, "Fork settings", FontAwesomeIcon.CodeBranch, "Runs, repairs and buttons the fork adds",
+        => new(ForkPageId, ForkLabel, FontAwesomeIcon.CodeBranch, ForkDescription,
             new M3SettingsGroup("fork_runs", "Runs", FontAwesomeIcon.Route, null,
                 Custom("Buy From Vendors master switch vendor run fork", ForkSettingsPage.DrawBuyBeforeGathering),
-                Custom("Sprint When Walking sprint vnavmesh fork", ForkSettingsPage.DrawSprint),
+                Toggle(() => Config.SprintWhenWalking),
                 Custom("Summoning Bell retainer bell per character fork", ForkSettingsPage.DrawBellZone),
-                Custom("Repair with dark matter only self repair mender fork", ForkSettingsPage.DrawDarkMatterOnly),
-                Custom("Repair All Gear After a Run After-Run Threshold mender fork", ForkSettingsPage.DrawRepairAfterRun)),
+                Toggle(() => Config.VulcanRepairConfig.DarkMatterOnly),
+                Nested(() => Config.VulcanRepairConfig.RepairAfterRun, Slider(() => Config.VulcanRepairConfig.AfterRunThreshold))),
             new M3SettingsGroup("fork_buttons", "Buttons", FontAwesomeIcon.HandPointer, null,
                 Custom("Clear Green Marks Keep GC Mission Lists fork", ForkSettingsPage.DrawEverydayButtons),
                 Custom("Reset generated lists Reset settings to policy fork", ForkSettingsPage.DrawResetButtons)),

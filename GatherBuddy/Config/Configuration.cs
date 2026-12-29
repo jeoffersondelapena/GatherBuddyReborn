@@ -165,6 +165,10 @@ public partial class Configuration : IPluginConfiguration
     [Node("vulcan")]
     public bool VulcanBuyEverythingSold { get; set; } = false;
     [Node("general")]
+    [Setting("Sprint When Walking (fork)",
+        "Use Sprint whenever the game allows it on a walk GatherBuddy drives: to a vendor, a summoning bell or a mender, "
+      + "or between gathering spots on foot. Skipped on walks under 30 yalms and while mounted. Your own movement is never touched.",
+        Keywords = "sprint vnavmesh")]
     public bool SprintWhenWalking { get; set; } = true;
     [Node("vulcan")]
     [Setting("Action delay", "Delay in milliseconds between crafting actions. 0 is instant, 1000 the most.")]
@@ -725,6 +729,13 @@ public class VulcanRepairConfig
     [RequiresPlugin("vnavmesh", "vnavmesh")]
     [AnyPlugin]
     public bool PrioritizeNPCRepair { get; set; } = true;
+    [Setting("Repair with dark matter only (fork)",
+        "Every repair GatherBuddy makes goes through the game's Repair window with your dark matter, and no run visits a mender: "
+      + "between crafts (Prioritize NPC repair in Vulcan's settings is ignored) and after a run (every category, armoury chest and bags "
+      + "included); gathering and fishing always repaired this way. A worn piece the character cannot repair by hand, for want of the dark "
+      + "matter grade or the repair class's level, pauses the run at home and says why in chat, in a toast and in the attention note; the "
+      + "run's end lists it again. Off: between crafts and after a run GatherBuddy may visit a mender, as before.",
+        Keywords = "self repair mender")]
     public bool DarkMatterOnly { get; set; } = true;
 
     [JsonIgnore]
@@ -734,6 +745,16 @@ public class VulcanRepairConfig
     [DependsOn(nameof(PrioritizeNPCRepair))]
     public uint PreferredRepairNPCDataId { get; set; } = 0;
 
+    [Setting("Repair All Gear After a Run (fork)",
+        "When a crafting run or a gathering run is over, repair every gear category including the armoury chest and bags, then go "
+      + "home unless already there. With Repair with dark matter only (fork) on, by hand where the run ended; otherwise at a mender, picked as "
+      + "a summoning bell is (one in sight, such as one hired into your home, else the nearest in the current zone, else the preferred one in "
+      + "Vulcan's settings, else the one cheapest to teleport to).",
+        Keywords = "mender")]
     public bool RepairAfterRun { get; set; } = true;
+    [Setting("After-Run Threshold % (fork)",
+        "Repair after the run when any piece of gear is below this condition; 100 means anything not fully repaired.")]
+    [SettingRange(1, 100)]
+    [DependsOn(nameof(RepairAfterRun))]
     public int AfterRunThreshold { get; set; } = 50;
 }

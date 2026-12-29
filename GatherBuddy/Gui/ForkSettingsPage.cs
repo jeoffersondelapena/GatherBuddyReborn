@@ -5,7 +5,6 @@ using Dalamud.Interface;
 using GatherBuddy.Crafting;
 using GatherBuddy.ForkLogic;
 using GatherBuddy.Helpers;
-using GatherBuddy.RebornUI.Settings;
 using RebornMaterial;
 
 namespace GatherBuddy.Gui;
@@ -31,12 +30,6 @@ internal static class ForkSettingsPage
         });
     }
 
-    public static void DrawSprint()
-        => SettingRows.Switch("Sprint When Walking (fork)",
-            "Use Sprint whenever the game allows it on a walk GatherBuddy drives: to a vendor, a summoning bell or a mender, "
-          + "or between gathering spots on foot. Skipped on walks under 30 yalms and while mounted. Your own movement is never touched.",
-            GatherBuddy.Config.SprintWhenWalking, v => GatherBuddy.Config.SprintWhenWalking = v);
-
     public static void DrawBellZone()
     {
         var chosen = CharacterSettings.BellZone;
@@ -60,36 +53,6 @@ internal static class ForkSettingsPage
               + (zones.Count == 0 ? " Reading the towns and housing districts..." : ""), true)
          && index >= 0 && index < ids.Count && ids[index] != chosen)
             CharacterSettings.BellZone = ids[index];
-    }
-
-    public static void DrawDarkMatterOnly()
-    {
-        var config = GatherBuddy.Config.VulcanRepairConfig;
-        SettingRows.Switch("Repair with dark matter only (fork)",
-            "Every repair GatherBuddy makes goes through the game's Repair window with your dark matter, and no run visits a mender: "
-          + "between crafts (Prioritize NPC repair in Vulcan's settings is ignored) and after a run (every category, armoury chest and bags "
-          + "included); gathering and fishing always repaired this way. A worn piece the character cannot repair by hand, for want of the dark "
-          + "matter grade or the repair class's level, pauses the run at home and says why in chat, in a toast and in the attention note; the "
-          + "run's end lists it again. Off: between crafts and after a run GatherBuddy may visit a mender, as before.",
-            config.DarkMatterOnly, v => config.DarkMatterOnly = v);
-    }
-
-    public static void DrawRepairAfterRun()
-    {
-        var config = GatherBuddy.Config.VulcanRepairConfig;
-        SettingRows.Switch("Repair All Gear After a Run (fork)",
-            "When a crafting run or a gathering run is over, repair every gear category including the armoury chest and bags, then go "
-          + "home unless already there. With Repair with dark matter only (fork) on, by hand where the run ended; otherwise at a mender, picked as "
-          + "a summoning bell is (one in sight, such as one hired into your home, else the nearest in the current zone, else the preferred one in "
-          + "Vulcan's settings, else the one cheapest to teleport to).",
-            config.RepairAfterRun, v => config.RepairAfterRun = v);
-        if (!config.RepairAfterRun)
-            return;
-
-        using var sub = M3SubGroup.Begin();
-        SettingRows.Slider("After-Run Threshold % (fork)",
-            "Repair after the run when any piece of gear is below this condition; 100 means anything not fully repaired.",
-            config.AfterRunThreshold, 1, 100, v => config.AfterRunThreshold = v);
     }
 
     public static void DrawResetSettings()

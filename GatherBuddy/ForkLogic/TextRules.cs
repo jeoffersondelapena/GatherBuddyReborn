@@ -20,6 +20,18 @@ public static class TextRules
             _ => $"{lists[0]} + {lists.Count - 1} more",
         };
 
+    public static string PolicyReset(int options, IReadOnlyList<string> changed, IReadOnlyList<string> missing, IReadOnlyList<string> refused)
+    {
+        var text = changed.Count == 0
+            ? $"Settings already match the policy ({options} checked)."
+            : $"Settings reset to the policy: {changed.Count} changed ({string.Join(", ", changed)}).";
+        if (missing.Count > 0)
+            text += $" Not found in this version: {string.Join(", ", missing)}.";
+        if (refused.Count > 0)
+            text += $" Not applied, since the setting does not take the value: {string.Join(", ", refused)}.";
+        return text;
+    }
+
     public const string Crafting  = "Crafting";
     public const string Gathering = "Gathering";
     public const string BuyList   = "Buy list";
