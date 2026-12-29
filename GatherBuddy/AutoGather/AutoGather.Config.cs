@@ -109,7 +109,8 @@ namespace GatherBuddy.AutoGather
         public bool UseNavigation { get; set; } = true;
         [Setting("Navigation plugin", "Which plugin moves your character. Auto uses the first one loaded, in this order: NavReborn, MappingTheRealm, vnavmesh.", Keywords = "navmesh pathfinding")]
         [DependsOn(nameof(UseNavigation))]
-        public NavigationPlugin NavigationPlugin { get; set; } = NavigationPlugin.Auto;
+        // fork: the runs were proved with vnavmesh; Auto would hand them to MappingTheRealm whenever that is loaded
+        public NavigationPlugin NavigationPlugin { get; set; } = NavigationPlugin.VNavmesh;
         public bool UseAutoHook { get; set; } = true;
         public bool DisableAutoHookOnStop { get; set; } = false;
         [Setting("AutoHook preset", "Which AutoHook preset rod fishing uses. Spearfishing always uses GBR-generated AutoGig presets.", Keywords = "GBR generated my presets existing global preset fish ID")]
