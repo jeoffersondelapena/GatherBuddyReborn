@@ -1,4 +1,4 @@
-# Rebase patches onto upstream, build on a Mac, publish the build by commit, push. A conflict fails and leaves the branch alone.
+# Rebase patches onto upstream, build on a Mac or a Linux runner, publish the build by commit, push. A conflict fails and leaves the branch alone.
 name: upstream-sync
 on:
   workflow_dispatch:
@@ -48,6 +48,7 @@ jobs:
         run: |
           # The SDK's macOS default path wins over DALAMUD_HOME, so mirror the Mac's layout exactly.
           DEV="$HOME/Library/Application Support/XIV on Mac/dalamud/Hooks/dev"
+          if [ "$RUNNER_OS" = Linux ]; then DEV="$HOME/.xlcore/dalamud/Hooks/dev"; fi
           curl -fsSL https://goatcorp.github.io/dalamud-distrib/latest.zip -o /tmp/dalamud.zip
           mkdir -p "$DEV" && unzip -q /tmp/dalamud.zip -d "$DEV"
           echo "DALAMUD_HOME=$DEV" >> "$GITHUB_ENV"
