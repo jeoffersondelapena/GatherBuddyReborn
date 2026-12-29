@@ -18,12 +18,12 @@ internal static unsafe class Sprint
             return;
 
         _checked = DateTime.UtcNow;
-        if (!Driving() || Dalamud.Objects.LocalPlayer is not { } player || !VNavmesh.Path.IsRunning())
+        if (!Driving() || Dalamud.Objects.LocalPlayer is not { } player || !Navigation.Path.IsRunning())
             return;
 
         var actions = ActionManager.Instance();
         var ready   = actions != null && actions->GetActionStatus(ActionType.GeneralAction, SprintRules.GeneralActionId) == 0;
-        var left    = SprintRules.Left(player.Position, VNavmesh.Path.ListWaypoints());
+        var left    = SprintRules.Left(player.Position, Navigation.Path.ListWaypoints());
         if (!SprintRules.Now(true, Dalamud.Conditions[ConditionFlag.Mounted], ready, left))
             return;
 

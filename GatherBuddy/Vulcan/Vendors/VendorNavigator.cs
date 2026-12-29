@@ -1866,7 +1866,7 @@ public class VendorNavigator
         _usingLiveNpcDestination  = true;
         _lastRepathTime           = DateTime.UtcNow;
         GatherBuddy.Log.Debug($"[VendorNavigator] Walking straight ({_straightWalks}/{TripRules.StraightWalkTries}): {why}");
-        VNavmesh.Path.MoveTo([destination], false);
+        Navigation.Path.MoveTo([destination], false);
         return true;
     }
 
