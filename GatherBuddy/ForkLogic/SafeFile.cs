@@ -31,6 +31,43 @@ public static class SafeFile
         }
     }
 
+    // between the two renames of upstream's write the file is gone and its backup is there
+    public static bool AwaitSwap(string path, string backup, int attempts = 5, int waitMs = 100)
+    {
+        for (var attempt = 1; attempt < attempts && !File.Exists(path) && File.Exists(backup); attempt++)
+            Thread.Sleep(waitMs);
+
+        return File.Exists(path);
+    }
+
+    public static string ReadSwapped(string path, string backup, int attempts = 5, int waitMs = 100)
+    {
+        for (var attempt = 1;; attempt++)
+        {
+            try
+            {
+                return File.ReadAllText(path);
+            }
+            catch (Exception e) when (attempt < attempts && (e is IOException or UnauthorizedAccessException) && (File.Exists(path) || File.Exists(backup)))
+            {
+                Thread.Sleep(waitMs);
+            }
+        }
+    }
+
+    public static string KeepCopy(string folder, string stem, string text, DateTime now)
+    {
+        foreach (var old in Directory.GetFiles(folder, $"{stem}-*.json"))
+        {
+            if (File.ReadAllText(old) == text)
+                return old;
+        }
+
+        var path = Path.Combine(folder, $"{stem}-{now:yyyyMMdd-HHmmss}.json");
+        File.WriteAllText(path, text);
+        return path;
+    }
+
     public static string Read(string path, int attempts = 5, int waitMs = 100)
     {
         for (var attempt = 1;; attempt++)

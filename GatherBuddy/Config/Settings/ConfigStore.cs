@@ -55,6 +55,9 @@ public sealed class ConfigStore
             Problems.Add(problem);
             Volatile.Write(ref _problemCount, Problems.Count);
         }
+
+        // fork: the notification lasts 30 seconds, the attention note until it is read
+        global::GatherBuddy.Helpers.DoctorNote.Files(problem);
     }
 
     public static ConfigStore Load(FileInfo file)
@@ -80,13 +83,15 @@ public sealed class ConfigStore
         return store;
     }
 
-    private static ConfigStore LoadFrom(string path)
+    private static ConfigStore LoadFrom(string path, bool again = false)
     {
         if (ConfigFiles.RecoverFromDowngrade(path, static text => JObject.Parse(text).ContainsKey("Format")) is { } downgraded)
         {
             Report($"An older version of GatherBuddy Reborn replaced the settings file. The settings this version saved last were restored, and the older file was kept as {Path.GetFileName(downgraded)}.");
         }
 
+        // fork: the other game window may be swapping the file in at this moment
+        global::GatherBuddy.ForkLogic.SafeFile.AwaitSwap(path, ConfigFiles.BackupPath(path));
         foreach (var candidate in new[] { path, ConfigFiles.BackupPath(path) })
         {
             if (!File.Exists(candidate))
@@ -97,7 +102,9 @@ public sealed class ConfigStore
             JObject root;
             try
             {
-                root = JObject.Parse(File.ReadAllText(candidate));
+                root = JObject.Parse(candidate == path
+                    ? global::GatherBuddy.ForkLogic.SafeFile.ReadSwapped(candidate, ConfigFiles.BackupPath(path))
+                    : global::GatherBuddy.ForkLogic.SafeFile.Read(candidate));
             }
             catch (Exception e)
             {
@@ -123,9 +130,30 @@ public sealed class ConfigStore
                 return store;
             }
 
-            if (candidate == path && ImportLegacy(path, candidate, static () => Dalamud.PluginInterface.GetPluginConfig() as Configuration) is { } legacy)
+            if (candidate == path)
             {
-                return legacy;
+                // fork: Dalamud's own read of a file the other window has just converted gives all defaults
+                Configuration? read   = null;
+                Exception?     failed = null;
+                try
+                {
+                    read = Dalamud.PluginInterface.GetPluginConfig() as Configuration;
+                }
+                catch (Exception e)
+                {
+                    failed = e;
+                }
+
+                if (!again && NowStandard(path) != false)
+                {
+                    GatherBuddy.Log.Information("[Config] The settings file changed while it was read as the old layout; reading it again.");
+                    return LoadFrom(path, true);
+                }
+
+                if (ImportLegacy(path, candidate, () => failed == null ? read : throw failed) is { } legacy)
+                {
+                    return legacy;
+                }
             }
         }
 
@@ -137,6 +165,18 @@ public sealed class ConfigStore
         var fresh = new ConfigStore(path, new Configuration());
         fresh._dirty = true;
         return fresh;
+    }
+
+    private static bool? NowStandard(string path)
+    {
+        try
+        {
+            return JObject.Parse(global::GatherBuddy.ForkLogic.SafeFile.ReadSwapped(path, ConfigFiles.BackupPath(path))).ContainsKey("Format");
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     private static ConfigStore? ImportLegacy(string path, string candidate, Func<Configuration?> read)
@@ -164,7 +204,13 @@ public sealed class ConfigStore
         var store = new ConfigStore(path, legacy);
         foreach (var setting in ConfigSchema.AllSettings)
         {
-            var value = ConfigValidation.Validate(setting, setting.GetBoxed(legacy), out _);
+            var held  = setting.GetBoxed(legacy);
+            var value = ConfigValidation.Validate(setting, held, out var valid);
+            if (!valid && held != null) // fork
+            {
+                Report($"The setting {setting.Path} had a value in the old settings file that it does not take and is back to its default.");
+            }
+
             setting.SetBoxed(legacy, value);
         }
 
@@ -173,8 +219,30 @@ public sealed class ConfigStore
         return store;
     }
 
+    // fork: a dropped value is gone at the next save, so the file is kept once as it was
+    private string? _loadedFrom;
+    private bool    _keptForValue;
+
+    private string KeptForValue(ConfigNodeInfo node)
+    {
+        if (_keptForValue || _loadedFrom == null || _readOnly || _newerNodes.ContainsKey(node))
+        {
+            return string.Empty;
+        }
+
+        _keptForValue = true;
+        if (ConfigFiles.Quarantine(_loadedFrom, true) is not { } kept)
+        {
+            return " No copy of the file as it was could be kept, so the file is left as it is until its next save.";
+        }
+
+        _dirty = true;
+        return $" The file as it was is kept as {Path.GetFileName(kept)}.";
+    }
+
     private void LoadStandard(JObject root, string source)
     {
+        _loadedFrom = source;
         var format = root["Format"]?.Type == JTokenType.Integer ? root.Value<int>("Format") : 0;
         if (format > FormatVersion)
         {
@@ -186,6 +254,7 @@ public sealed class ConfigStore
         var keptCopy = false;
         if (root["Nodes"] is not JObject nodes)
         {
+            Report("The settings file holds no settings, so every setting is back to its default."); // fork
             return;
         }
 
@@ -210,6 +279,7 @@ public sealed class ConfigStore
                 {
                     keptCopy = true;
                     var kept = ConfigFiles.Quarantine(source, true);
+                    _dirty |= kept != null && !_readOnly; // fork
                     Report($"The '{node.Key}' settings could not be read and are back to their defaults. The file was kept as {Path.GetFileName(kept ?? source)}.");
                 }
                 else
@@ -292,13 +362,14 @@ public sealed class ConfigStore
             catch (Exception e)
             {
                 GatherBuddy.Log.Warning($"[Config] {setting.Path} has an unreadable value and uses its default: {e.Message}");
+                Report($"The setting {setting.Path} had a value that could not be read and is back to its default ({e.GetType().Name}).{KeptForValue(node)}"); // fork
                 continue;
             }
 
             var validated = ConfigValidation.Validate(setting, parsed, out var valid);
             if (!valid)
             {
-                GatherBuddy.Log.Warning($"[Config] {setting.Path} has an invalid value and uses its default.");
+                Report($"The setting {setting.Path} had a value it does not take and is back to its default.{KeptForValue(node)}");
                 continue;
             }
 

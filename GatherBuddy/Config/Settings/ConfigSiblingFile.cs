@@ -55,6 +55,7 @@ public sealed class ConfigSiblingFile
             ConfigStore.Report($"An older version of GatherBuddy Reborn replaced {FileName}. The {what} this version saved last were restored, and the older file was kept as {Path.GetFileName(downgraded)}.");
         }
 
+        SafeFile.AwaitSwap(FullPath, ConfigFiles.BackupPath(FullPath)); // fork
         foreach (var candidate in new[] { FullPath, ConfigFiles.BackupPath(FullPath) })
         {
             if (!File.Exists(candidate))
@@ -64,8 +65,7 @@ public sealed class ConfigSiblingFile
 
             try
             {
-                // fork: the other game window may be swapping the file in at this moment
-                var token = JToken.Parse(SafeFile.Read(candidate));
+                var token = JToken.Parse(candidate == FullPath ? SafeFile.ReadSwapped(candidate, ConfigFiles.BackupPath(FullPath)) : SafeFile.Read(candidate));
                 var (version, data) = Unwrap(token);
                 ReadOnly = version > Version;
                 var result = parse(data, version);
@@ -77,6 +77,7 @@ public sealed class ConfigSiblingFile
                 if (candidate != FullPath)
                 {
                     ConfigStore.Report($"{what} were restored from {Path.GetFileName(candidate)}.");
+                    Reinstate(candidate, version);
                 }
 
                 if (ReadOnly)
@@ -94,10 +95,30 @@ public sealed class ConfigSiblingFile
                     var kept = ConfigFiles.Quarantine(candidate);
                     ConfigStore.Report($"{what} could not be read. The file was kept as {Path.GetFileName(kept ?? candidate)}.");
                 }
+                else if (quarantine)
+                {
+                    ConfigStore.Report($"{what} could not be read from {Path.GetFileName(candidate)} either."); // fork
+                }
             }
         }
 
         return null;
+    }
+
+    // fork: put back at once, or every start restores and reports it anew
+    private void Reinstate(string backup, int version)
+    {
+        try
+        {
+            if (version > 0 && !File.Exists(FullPath))
+            {
+                File.Copy(backup, FullPath);
+            }
+        }
+        catch (Exception e)
+        {
+            GatherBuddy.Log.Warning($"Could not put {FileName} back from its backup: {e.Message}");
+        }
     }
 
     public void Save(Func<JToken> snapshot)
@@ -170,6 +191,7 @@ public sealed class ConfigSiblingFile
         catch (Exception e)
         {
             GatherBuddy.Log.Error($"Could not save {FileName}:\n{e}");
+            ConfigStore.Report($"{FileName} could not be put together for saving, so its last change is not saved ({e.GetType().Name})."); // fork
         }
     }
 

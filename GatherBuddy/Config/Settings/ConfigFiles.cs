@@ -49,6 +49,7 @@ public static class ConfigFiles
         catch (Exception e)
         {
             GatherBuddy.Log.Error($"Could not restore {path} from {copy}: {e.Message}");
+            ConfigStore.Report($"An older file replaced {Path.GetFileName(path)}, and what this version saved last could not be put back."); // fork
             return null;
         }
     }
@@ -117,8 +118,14 @@ public static class ConfigFiles
             return null;
         }
 
-        var target = Path.Combine(Path.GetDirectoryName(path)!,
-            $"{Path.GetFileNameWithoutExtension(path)}.broken-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+        var folder = Path.GetDirectoryName(path)!;
+        var stem   = $"{Path.GetFileNameWithoutExtension(path)}.broken-{DateTime.Now:yyyyMMdd-HHmmss}";
+        var target = Path.Combine(folder, $"{stem}.json");
+        for (var n = 2; File.Exists(target); n++) // fork
+        {
+            target = Path.Combine(folder, $"{stem}-{n}.json");
+        }
+
         try
         {
             if (keepOriginal)
@@ -206,14 +213,25 @@ public sealed class ConfigFileWriter(string path)
         }
     }
 
+    // fork: a write that meets the other window's read is made again
+    private const int WriteTries   = 3;
+    private const int WriteRetryMs = 300;
+
+    private bool _toldFailing;
+
     private void WriteLoop()
     {
+        var     failures = 0;
+        string? again    = null;
         while (true)
         {
             string? text;
             lock (_lock)
             {
-                text = _pending;
+                if (_pending != null)
+                    failures = 0;
+
+                text     = _pending ?? again;
                 _pending = null;
                 if (text == null)
                 {
@@ -226,11 +244,23 @@ public sealed class ConfigFileWriter(string path)
             {
                 ConfigFiles.WriteAtomic(Path, text);
                 _lastWriteFailed = false;
+                _toldFailing     = false;
+                (failures, again) = (0, null);
             }
             catch (Exception e)
             {
                 _lastWriteFailed = true;
                 GatherBuddy.Log.Error($"Could not write {Path}: {e}");
+                again = ++failures < WriteTries ? text : null;
+                if (again != null)
+                {
+                    Thread.Sleep(WriteRetryMs);
+                }
+                else if (!_toldFailing)
+                {
+                    _toldFailing = true;
+                    ConfigStore.Report($"{System.IO.Path.GetFileName(Path)} could not be written {WriteTries} times in a row, so its last change is not saved ({e.GetType().Name}).");
+                }
             }
         }
     }

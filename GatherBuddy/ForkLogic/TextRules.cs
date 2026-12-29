@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
 
@@ -243,6 +244,44 @@ public static class TextRules
             kept.RemoveAt(mine);
         else
             kept.Add($"{source}: {note}");
+        return kept;
+    }
+
+    public const int FilesNoteMost = 500;
+
+    private const string FilesLead = "the plugin could not take or keep its settings or lists as saved";
+
+    private static readonly Regex FilesMore = new(@"; and (\d+) more since, the last on .*$");
+
+    /// <summary>The attention file's lines after one more problem with the plugin's files; null when the note tells it already.</summary>
+    public static List<string>? WithFilesProblem(IEnumerable<string> lines, string source, string problem, DateTime when)
+    {
+        var kept = lines.Where(l => l.Trim().Length > 0).ToList();
+        var line = FirstLine(problem, 300);
+        var told = line.EndsWith("...") ? line : line.TrimEnd('.');
+        var time = when.ToString("MMM d 'at' h:mm tt", CultureInfo.InvariantCulture);
+        var mine = kept.FindIndex(l => l.StartsWith(source + ":"));
+        if (mine < 0)
+        {
+            kept.Add($"{source}: {FilesLead}. {time}: {told}");
+            return kept;
+        }
+
+        var standing = kept[mine];
+        if (standing.EndsWith($": {told}") || standing.Contains($": {told}; "))
+            return null;
+
+        var more = FilesMore.Match(standing);
+        if (more.Success || standing.Length + 2 + time.Length + 2 + told.Length > FilesNoteMost)
+        {
+            var count = more.Success && int.TryParse(more.Groups[1].Value, out var counted) ? counted + 1 : 1;
+            kept[mine] = $"{(more.Success ? standing[..more.Index] : standing)}; and {count} more since, the last on {time}: {told}";
+        }
+        else
+        {
+            kept[mine] = $"{standing}; {time}: {told}";
+        }
+
         return kept;
     }
 }

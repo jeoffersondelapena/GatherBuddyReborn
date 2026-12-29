@@ -248,6 +248,7 @@ public partial class AutoGatherListsManager : IDisposable
             _stateFor    = key;
             _stateBroken = true;
             GatherBuddy.Log.Error($"[CharacterListState] list state not applied, this character's file is left alone until the next login:\n{e}");
+            ConfigStore.Report($"A character's list switches could not be applied ({e.GetType().Name}); that character's lists stay as they are until the next login.");
         }
     }
 
@@ -379,6 +380,7 @@ public partial class AutoGatherListsManager : IDisposable
         catch (Exception e)
         {
             GatherBuddy.Log.Error($"Error serializing auto-gather lists data:\n{e}");
+            ConfigStore.Report($"The gathering lists could not be saved ({e.GetType().Name}).");
         }
     }
 

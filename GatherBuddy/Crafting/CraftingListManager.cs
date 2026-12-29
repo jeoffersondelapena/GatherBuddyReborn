@@ -1,6 +1,7 @@
 using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 
 namespace GatherBuddy.Crafting;
@@ -436,6 +437,7 @@ public class CraftingListManager
         catch (Exception ex)
         {
             GatherBuddy.Log.Error($"[CraftingListManager] Error saving lists: {ex.Message}");
+            global::GatherBuddy.Config.Settings.ConfigStore.Report($"The crafting lists could not be saved ({ex.GetType().Name}).");
         }
     }
 
@@ -520,6 +522,30 @@ public class CraftingListManager
         {
             GatherBuddy.Log.Error($"[CraftingListManager] Error loading lists: {ex.Message}");
             _lists = [];
+            global::GatherBuddy.Config.Settings.ConfigStore.Report($"The crafting lists could not be read ({ex.GetType().Name}) and start empty. {KeptUnread(out var copied)}");
+            if (copied)
+            {
+                GatherBuddy.Config.CraftingLists = string.Empty;
+                GatherBuddy.Config.Save();
+            }
+        }
+    }
+
+    // fork: kept in a file of its own before a save takes its place
+    private static string KeptUnread(out bool copied)
+    {
+        try
+        {
+            var path = global::GatherBuddy.ForkLogic.SafeFile.KeepCopy(Dalamud.PluginInterface.ConfigDirectory.FullName, "crafting-lists.unreadable",
+                GatherBuddy.Config.CraftingLists, DateTime.Now);
+            copied = true;
+            return $"What was saved is kept as {Path.GetFileName(path)}.";
+        }
+        catch (Exception e)
+        {
+            GatherBuddy.Log.Error($"[CraftingListManager] The unreadable lists could not be kept: {e.Message}");
+            copied = false;
+            return "What was saved could not be kept in a file of its own, so it stays in the settings.";
         }
     }
 

@@ -310,6 +310,8 @@ public class GatherGroupManager
         catch (Exception e)
         {
             GatherBuddy.Log.Error($"Error loading gather groups:\n{e}");
+            // fork: told, since the defaults are saved over the groups below
+            global::GatherBuddy.Config.Settings.ConfigStore.Report($"The gather groups could not be read and were replaced by the defaults ({e.GetType().Name}).");
             manager.Groups.Clear();
             manager.SetDefaults();
             manager.Save();

@@ -23,24 +23,31 @@ public static class CharacterListState
     private static string PathFor(string key)
         => Path.Combine(Dalamud.PluginInterface.ConfigDirectory.FullName, $"gather-state-{key}.json");
 
-    public static Dictionary<string, ListStateRules.Entry> Load(string key)
+    public static Dictionary<string, ListStateRules.Entry> Load(string key, bool told = true)
     {
         var path = PathFor(key);
         try
         {
             if (File.Exists(path))
-                return ListStateRules.Deserialize(SafeFile.Read(path, attempts: 1));
+                return ListStateRules.Deserialize(SafeFile.Read(path));
         }
         catch (Exception e)
         {
             GatherBuddy.Log.Warning($"[CharacterListState] {path} unreadable, kept as .unreadable and starting with every list off: {e.Message}");
+            var copied = true;
             try
             {
                 File.Copy(path, path + ".unreadable", true);
             }
             catch (Exception)
             {
+                copied = false;
             }
+
+            // the file's name holds the character's key, so the note leaves it out
+            if (told)
+                global::GatherBuddy.Config.Settings.ConfigStore.Report($"A character's file of list switches could not be read ({e.GetType().Name}), so every list "
+                  + $"starts off for that character{(copied ? "; the file is kept beside it as .unreadable" : "")}.");
         }
 
         return new();
@@ -52,7 +59,7 @@ public static class CharacterListState
         foreach (var path in Directory.GetFiles(Dalamud.PluginInterface.ConfigDirectory.FullName, "gather-state-*.json"))
         {
             var key   = Path.GetFileNameWithoutExtension(path)["gather-state-".Length..];
-            var state = Load(key);
+            var state = Load(key, false);
             if (ListStateRules.Forget(state, keys))
                 Save(key, state);
         }

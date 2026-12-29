@@ -108,6 +108,68 @@ public class TextRulesTests
         Assert.Equal(new[] { "GatherBuddyReborn crafting: first failure" }, first);
     }
 
+    private const string Files = "GatherBuddyReborn settings";
+    private const string Lead  = "GatherBuddyReborn settings: the plugin could not take or keep its settings or lists as saved. ";
+
+    private static readonly DateTime Evening = new(2026, 12, 29, 21, 5, 0);
+
+    [Fact]
+    public void A_file_problem_is_one_line_with_its_time_beside_the_other_sources_notes()
+    {
+        var lines = TextRules.WithFilesProblem(new[] { "GatherBuddyReborn crafting: x", "" }, Files, "Settings were restored from GatherBuddyReborn.bak.", Evening);
+        Assert.Equal(new[] { "GatherBuddyReborn crafting: x", Lead + "Dec 29 at 9:05 PM: Settings were restored from GatherBuddyReborn.bak" }, lines);
+        var two = TextRules.WithFilesProblem(Array.Empty<string>(), Files, "The settings file could not be read.\nSecond line.", new DateTime(2027, 1, 3, 0, 30, 0))!;
+        Assert.Equal(new[] { Lead + "Jan 3 at 12:30 AM: The settings file could not be read" }, two);
+        var cut = Assert.Single(TextRules.WithFilesProblem(Array.Empty<string>(), Files, new string('x', 500), Evening)!);
+        Assert.DoesNotContain('\n', cut);
+        Assert.EndsWith(": " + new string('x', 297) + "...", cut);
+    }
+
+    [Fact]
+    public void A_later_problem_is_added_to_the_standing_note_and_never_takes_its_place()
+    {
+        var first = TextRules.WithFilesProblem(new[] { "Network: packet loss" }, Files, "The settings file could not be read and was kept as a.json.", Evening)!;
+        // whoever adds to it, what nobody has read yet stays in the line
+        var second = TextRules.WithFilesProblem(first, Files, "Settings were restored from GatherBuddyReborn.bak.", Evening.AddDays(1).AddMinutes(1))!;
+        Assert.Equal(new[]
+        {
+            "Network: packet loss",
+            Lead + "Dec 29 at 9:05 PM: The settings file could not be read and was kept as a.json; Dec 30 at 9:06 PM: Settings were restored from GatherBuddyReborn.bak",
+        }, second);
+        Assert.Null(TextRules.WithFilesProblem(second, Files, "Settings were restored from GatherBuddyReborn.bak.", Evening.AddDays(5)));
+        Assert.Null(TextRules.WithFilesProblem(second, Files, "The settings file could not be read and was kept as a.json.", Evening.AddDays(5)));
+        Assert.Null(TextRules.WithNote(second, Files, "another text"));
+        Assert.Equal(second, TextRules.WithNote(second.Append("GatherBuddyReborn crafting: x"), Source, null));
+    }
+
+    [Fact]
+    public void A_note_that_is_full_counts_what_comes_after_and_ends_with_the_last_of_it()
+    {
+        var lines = TextRules.WithFilesProblem(Array.Empty<string>(), Files, new string('a', 120), Evening)!;
+        lines = TextRules.WithFilesProblem(lines, Files, new string('b', 120), Evening)!;
+        Assert.DoesNotContain("more since", lines[0]);
+        Assert.InRange(lines[0].Length, 350, TextRules.FilesNoteMost);
+        var full = TextRules.WithFilesProblem(lines, Files, new string('c', 150) + ".", Evening.AddHours(1))!;
+        Assert.Equal(lines[0] + "; and 1 more since, the last on Dec 29 at 10:05 PM: " + new string('c', 150), Assert.Single(full));
+        // a short one that would still fit is counted too, so the line stays in the order of time
+        var again = TextRules.WithFilesProblem(full, Files, "d", Evening.AddDays(2))!;
+        Assert.Equal(lines[0] + "; and 2 more since, the last on Dec 31 at 9:05 PM: d", Assert.Single(again));
+        Assert.Null(TextRules.WithFilesProblem(again, Files, new string('a', 120) + ".", Evening.AddDays(3)));
+        Assert.Null(TextRules.WithFilesProblem(again, Files, new string('b', 120), Evening.AddDays(3)));
+        Assert.Null(TextRules.WithFilesProblem(lines, Files, new string('b', 120), Evening.AddDays(3)));
+        Assert.Null(TextRules.WithFilesProblem(again, Files, "d.", Evening.AddDays(3)));
+        Assert.Null(TextRules.WithFilesProblem(full, Files, new string('c', 150), Evening.AddDays(3)));
+        var third = TextRules.WithFilesProblem(again, Files, new string('c', 150), Evening.AddDays(3))!;
+        Assert.Equal(lines[0] + "; and 3 more since, the last on Jan 1 at 9:05 PM: " + new string('c', 150), Assert.Single(third));
+        var parted = TextRules.WithFilesProblem(third, Files, "every list starts off; the file is kept beside it", Evening.AddDays(4))!;
+        Assert.Equal(lines[0] + "; and 4 more since, the last on Jan 2 at 9:05 PM: every list starts off; the file is kept beside it", Assert.Single(parted));
+        Assert.Null(TextRules.WithFilesProblem(parted, Files, "every list starts off; the file is kept beside it", Evening.AddDays(5)));
+        Assert.Equal(lines[0] + "; and 5 more since, the last on Jan 3 at 9:05 PM: d", Assert.Single(TextRules.WithFilesProblem(parted, Files, "d", Evening.AddDays(5))!));
+        // a problem whose words stand inside another's is a problem of its own
+        var inside = TextRules.WithFilesProblem(new[] { Lead + "Dec 29 at 9:05 PM: The lists were restored from a.bak" }, Files, "restored from a.bak", Evening)!;
+        Assert.EndsWith("The lists were restored from a.bak; Dec 29 at 9:05 PM: restored from a.bak", inside[0]);
+    }
+
     [Fact]
     public void Clearing_removes_only_this_sources_line()
     {
