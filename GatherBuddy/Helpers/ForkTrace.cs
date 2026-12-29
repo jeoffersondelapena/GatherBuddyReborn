@@ -29,7 +29,20 @@ public static class ForkTrace
         return "unknown item";
     }
 
+    // called inside the preset export: a line that cannot be made must not cost the preset
     public static string Describe(AHCustomPresetConfig preset)
+    {
+        try
+        {
+            return Described(preset);
+        }
+        catch (System.Exception e)
+        {
+            return $"preset '{preset.PresetName}': not described ({e.Message})";
+        }
+    }
+
+    private static string Described(AHCustomPresetConfig preset)
     {
         var sb = new StringBuilder($"preset '{preset.PresetName}': bait ");
         sb.Append(preset.ListOfBaits.Count == 0 ? "none" : string.Join("; ", preset.ListOfBaits.Select(DescribeHook)));
@@ -41,8 +54,36 @@ public static class ForkTrace
         if (rules.Count > 0)
             sb.Append(" | on catch ").Append(string.Join("; ", rules.Select(DescribeRule)));
         if (preset.ExtraCfg is { Enabled: true } extra)
+        {
             sb.Append(" | forced bait ").Append(extra.ForceBaitSwap ? Named(extra.ForcedBaitId) : "off");
+            if (extra.Triggers.Count > 0)
+                sb.Append(" | triggers ").Append(string.Join("; ", extra.Triggers.Select(DescribeTrigger)));
+        }
+
         return sb.ToString();
+    }
+
+    private static string DescribeTrigger(AHExtraTrigger trigger)
+    {
+        var groups = (trigger.ConditionSet?.Groups ?? []).Select(g
+            => string.Join(g.CombineMode == AHConditionGroup.CombineAny ? " or " : " and ", g.Conditions.Select(DescribeCondition)));
+        var then = new List<string>();
+        if (trigger.SwapPreset)
+            then.Add($"preset '{trigger.PresetToSwap}'");
+        if (trigger.SwapBait)
+            then.Add($"bait {Named(trigger.BaitToSwap.Id)}");
+        return $"{(trigger.Enabled ? "" : "(off) ")}{string.Join(", and ", groups)} -> {(then.Count == 0 ? "nothing" : string.Join(" + ", then))}";
+    }
+
+    private static string DescribeCondition(AHCondition condition)
+    {
+        var p = condition.Parameters;
+        return condition.Type switch
+        {
+            "IntuitionActiveCD" => p.ContainsKey("inv") ? "no intuition" : "intuition",
+            "FishCountCD"       => $"{(p.GetValueOrDefault("id") is uint fish ? Named(fish) : "a fish")} caught {p.GetValueOrDefault("op")} {p.GetValueOrDefault("val")}",
+            _                   => condition.Type,
+        };
     }
 
     private static string DescribeHook(AHHookConfig hook)
