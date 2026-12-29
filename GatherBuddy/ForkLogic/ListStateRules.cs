@@ -47,6 +47,10 @@ public static class ListStateRules
     public static bool MayWrite(string? appliedFor, string? current)
         => current != null && appliedFor == current;
 
+    // two windows share the list file, so one writes it only for a change of its own or after a failed write
+    public static bool SharedNeedsWrite(string text, string? written, bool lastWriteFailed)
+        => text != written || lastWriteFailed;
+
     public static string Serialize(Dictionary<string, Entry> state)
         => JsonSerializer.Serialize(state, Indented);
 

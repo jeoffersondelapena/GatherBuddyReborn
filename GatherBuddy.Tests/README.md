@@ -13,7 +13,8 @@ files. The plugin's code calls them with the game's data; the tests call them wi
 What is covered:
 
 - `ListStateRules`: which gather lists are on and which items are unticked, per character; a character's file is only
-  written from the state that was loaded for that character.
+  written from the state that was loaded for that character; the list file both game windows share is written only when
+  the lists changed or its last write failed.
 - `QueueRules`: putting a recipe off to the end of a run (the loop that once froze the game), skipping within a bound,
   queueing every producer of a material before its consumer, and which class makes a shared material.
 - `CharacterSettingsRules`: a character's own mount beside the shared setting.

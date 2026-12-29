@@ -138,7 +138,7 @@ public partial class AutoGatherListsManager : IDisposable
         Dalamud.Framework.Update += OnUpdate;
     }
 
-    private AutoGatherListsManager(AutoGatherList.Config[] configs, string rawText)
+    private AutoGatherListsManager(AutoGatherList.Config[] configs, string rawText, int version)
     {
         _fileSystem = new FileSystem<AutoGatherList>();
         var change = false;
@@ -178,9 +178,14 @@ public partial class AutoGatherListsManager : IDisposable
 
         ApplyCharacterState(CharacterListState.Key());
         var normalized = SharedData(SharedLists()).ToString(Formatting.None);
-        if (normalized == rawText || ListStateRules.SameJson(normalized, rawText))
+        // a file still in the old layout is written once in upstream's new one, so the list tools meet one layout
+        if (version > 0 && (normalized == rawText || ListStateRules.SameJson(normalized, rawText)))
             _sharedJson = normalized;
-        if (change)
+        global::GatherBuddy.Helpers.ForkTrace.Info($"gather lists: {configs.Length} read from layout {version}; "
+          + (version == 0     ? "the old layout, so the file is written again in the new one"
+          : _sharedJson != null ? "the file is as this window would write it"
+                                : "the file differs from what this window would write, so its next save rewrites it"));
+        if (change || version == 0)
         {
             Save();
         }
@@ -361,8 +366,10 @@ public partial class AutoGatherListsManager : IDisposable
             var lists = SharedLists();
             var data  = SharedData(lists);
             var text  = data.ToString(Formatting.None);
-            if (text != _sharedJson)
+            if (ListStateRules.SharedNeedsWrite(text, _sharedJson, SaveFile.LastWriteFailed))
             {
+                if (text == _sharedJson)
+                    global::GatherBuddy.Helpers.ForkTrace.Info("gather lists: the last write of the shared file failed, writing it again");
                 SaveFile.Save(() => data);
                 _sharedJson = text;
             }
@@ -377,8 +384,9 @@ public partial class AutoGatherListsManager : IDisposable
 
     public static AutoGatherListsManager Load()
     {
-        static AutoGatherListsManager Parse(JToken token, int _)
-            => new(token.ToObject<AutoGatherList.Config[]>() ?? throw new InvalidDataException("The file is empty."), token.ToString(Formatting.None));
+        static AutoGatherListsManager Parse(JToken token, int version)
+            => new(token.ToObject<AutoGatherList.Config[]>() ?? throw new InvalidDataException("The file is empty."), token.ToString(Formatting.None),
+                version);
 
         var existed = SaveFile.Exists;
         var manager = SaveFile.Load(Parse, "Auto-gather lists");

@@ -93,6 +93,15 @@ public class ListStateRulesTests
         Assert.False(ListStateRules.SameJson(plugin, "[ not json"));
     }
 
+    [Theory]
+    [InlineData("[]", "[]", false, false)]
+    [InlineData("[1]", "[]", false, true)]
+    [InlineData("[]", null, false, true)]
+    [InlineData("[]", "[]", true, true)]
+    public void The_shared_list_file_is_written_when_the_lists_changed_or_the_last_write_failed(string text, string? written, bool failed,
+        bool expected)
+        => Assert.Equal(expected, ListStateRules.SharedNeedsWrite(text, written, failed));
+
     [Fact]
     public void A_list_is_keyed_by_folder_and_name_as_the_generator_keys_it()
     {

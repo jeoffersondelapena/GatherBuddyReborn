@@ -167,6 +167,12 @@ public sealed class ConfigFileWriter(string path)
 
     public string Path { get; } = path;
 
+    // fork: a caller that skips unchanged saves has to know when to write again
+    private volatile bool _lastWriteFailed;
+
+    public bool LastWriteFailed
+        => _lastWriteFailed;
+
     public void Enqueue(string text)
     {
         lock (_lock)
@@ -219,9 +225,11 @@ public sealed class ConfigFileWriter(string path)
             try
             {
                 ConfigFiles.WriteAtomic(Path, text);
+                _lastWriteFailed = false;
             }
             catch (Exception e)
             {
+                _lastWriteFailed = true;
                 GatherBuddy.Log.Error($"Could not write {Path}: {e}");
             }
         }

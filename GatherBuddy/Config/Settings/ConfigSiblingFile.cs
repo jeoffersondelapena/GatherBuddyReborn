@@ -1,3 +1,4 @@
+using GatherBuddy.ForkLogic;
 using Newtonsoft.Json.Linq;
 using System;
 using System.IO;
@@ -44,6 +45,9 @@ public sealed class ConfigSiblingFile
     public bool Exists
         => File.Exists(FullPath) || File.Exists(ConfigFiles.BackupPath(FullPath));
 
+    public bool LastWriteFailed
+        => _writer.LastWriteFailed;
+
     public T? Load<T>(Func<JToken, int, T> parse, string what, bool quarantine = true) where T : class
     {
         if (ConfigFiles.RecoverFromDowngrade(FullPath, static text => Unwrap(JToken.Parse(text)).Version > 0) is { } downgraded)
@@ -60,7 +64,8 @@ public sealed class ConfigSiblingFile
 
             try
             {
-                var token = JToken.Parse(File.ReadAllText(candidate));
+                // fork: the other game window may be swapping the file in at this moment
+                var token = JToken.Parse(SafeFile.Read(candidate));
                 var (version, data) = Unwrap(token);
                 ReadOnly = version > Version;
                 var result = parse(data, version);
